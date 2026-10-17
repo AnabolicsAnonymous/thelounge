@@ -17,6 +17,7 @@
 		@touchend="onTouchEnd"
 		@touchmove="onTouchCancel"
 		@touchcancel="onTouchCancel"
+		@contextmenu="onContextMenu"
 	>
 		<span
 			aria-hidden="true"
@@ -30,11 +31,25 @@
 				<span v-for="(param, id) in message.params" :key="id">{{
 					`&#32;${param}&#32;`
 				}}</span>
+				<MessageReactions
+					v-if="channel && message.reactions?.length"
+					:message="message"
+					:channel="channel"
+					:network="network"
+				/>
 			</span>
 		</template>
 		<template v-else-if="isAction()">
 			<span class="from"><span class="only-copy" aria-hidden="true">***&nbsp;</span></span>
 			<component :is="messageComponent" :network="network" :message="message" />
+			<!-- This branch's .content comes from the child component, so there is
+			     nothing to nest into; CSS wraps this sibling onto its own row. -->
+			<MessageReactions
+				v-if="channel && message.reactions?.length"
+				:message="message"
+				:channel="channel"
+				:network="network"
+			/>
 		</template>
 		<template v-else-if="message.type === 'action'">
 			<span class="from"><span class="only-copy">*&nbsp;</span></span>
@@ -58,6 +73,12 @@
 					:keep-scroll-position="keepScrollPosition"
 					:link="preview"
 					:channel="channel"
+				/>
+				<MessageReactions
+					v-if="channel && message.reactions?.length"
+					:message="message"
+					:channel="channel"
+					:network="network"
 				/>
 			</span>
 		</template>
@@ -105,6 +126,12 @@
 					:link="preview"
 					:channel="channel"
 				/>
+				<MessageReactions
+					v-if="channel && message.reactions?.length"
+					:message="message"
+					:channel="channel"
+					:network="network"
+				/>
 			</span>
 		</template>
 		<div v-if="canReply && message.msgid" class="msg-actions">
@@ -126,6 +153,7 @@ import Username from "./Username.vue";
 import LinkPreview from "./LinkPreview.vue";
 import ParsedMessage from "./ParsedMessage.vue";
 import ReplyContext from "./ReplyContext.vue";
+import MessageReactions from "./MessageReactions.vue";
 import MessageTypes from "./MessageTypes";
 import StatusmsgMarker from "./StatusmsgMarker.vue";
 
@@ -143,6 +171,7 @@ export default defineComponent({
 		...MessageTypes,
 		ReplyContext,
 		StatusmsgMarker,
+		MessageReactions,
 	},
 	props: {
 		message: {type: Object as PropType<ClientMessage>, required: true},
@@ -246,6 +275,23 @@ export default defineComponent({
 			}
 		};
 
+		const onContextMenu = (event: MouseEvent) => {
+			// Let the browser's own menu win where it is more useful: selected text,
+			// links and images. Also leave nicks alone, they have their own menu.
+			const target = event.target as HTMLElement | null;
+
+			if (
+				(window.getSelection()?.toString().length ?? 0) > 0 ||
+				target?.closest("a, img, .user")
+			) {
+				return;
+			}
+
+			// generateMessageContextMenu decides whether there is anything to show;
+			// preventDefault happens inside ContextMenu.open only if there is.
+			eventbus.emit("contextmenu:message", {message: props.message, event});
+		};
+
 		const onTouchStart = () => {
 			if (props.message.msgid && canReply.value) {
 				longPressTimer = setTimeout(() => {
@@ -295,6 +341,7 @@ export default defineComponent({
 			onTouchStart,
 			onTouchEnd,
 			onTouchCancel,
+			onContextMenu,
 		};
 	},
 });

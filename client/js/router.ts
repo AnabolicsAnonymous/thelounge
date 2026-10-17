@@ -8,6 +8,7 @@ import Help from "../components/Windows/Help.vue";
 import Changelog from "../components/Windows/Changelog.vue";
 import NetworkEdit from "../components/Windows/NetworkEdit.vue";
 import SearchResults from "../components/Windows/SearchResults.vue";
+import MessageContext from "../components/Windows/MessageContext.vue";
 import RoutedChat from "../components/RoutedChat.vue";
 import {store} from "./store";
 
@@ -106,6 +107,11 @@ const router = createRouter({
 			path: "/chan-:id/search",
 			component: SearchResults,
 		},
+		{
+			name: "MessageContext",
+			path: "/chan-:id/context",
+			component: MessageContext,
+		},
 	],
 });
 
@@ -143,6 +149,25 @@ router.beforeEach((to, from) => {
 	return true;
 });
 
+// A guard that returns false, or a route name that does not exist, aborts the
+// navigation without throwing: the click simply does nothing and the user has no
+// way to tell a dead link from a broken feature. This puts a reason in the
+// console so the next report comes with evidence attached.
+router.afterEach((to, from, failure) => {
+	if (failure) {
+		// eslint-disable-next-line no-console
+		console.error(
+			`Navigation to ${String(to.name ?? to.fullPath)} was aborted:`,
+			failure.message ?? failure
+		);
+	}
+});
+
+router.onError((error) => {
+	// eslint-disable-next-line no-console
+	console.error("Router error:", error);
+});
+
 router.afterEach((to) => {
 	if (store.state.appLoaded) {
 		if (window.innerWidth <= constants.mobileViewportPixels) {
@@ -153,6 +178,12 @@ router.afterEach((to) => {
 	if (store.state.activeChannel) {
 		const channel = store.state.activeChannel.channel;
 
+		// The search and context views belong to the channel they were opened
+		// from; the user has not left it. Trimming its scrollback here would make
+		// every jump (and every trip back from one) re-fetch history the client
+		// already had, which is exactly the slowness this is meant to remove.
+		const staysInChannel = Number(to.params.id) === channel.id;
+
 		if (to.name !== "RoutedChat") {
 			store.commit("activeChannel", undefined);
 		}
@@ -162,7 +193,7 @@ router.afterEach((to) => {
 			channel.firstUnread = channel.messages[channel.messages.length - 1].id;
 		}
 
-		if (channel.messages?.length > 100) {
+		if (!staysInChannel && channel.messages?.length > 100) {
 			channel.messages.splice(0, channel.messages.length - 100);
 			channel.moreHistoryAvailable = true;
 		}

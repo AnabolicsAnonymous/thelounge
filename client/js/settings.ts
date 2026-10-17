@@ -64,7 +64,11 @@ const defaultConfig = {
 		sync: "always",
 	},
 	typing: {
-		default: "receive",
+		// Sending is on by default. With "receive" nobody ever transmits +typing,
+		// so no other client has anything to display and the feature looks broken
+		// on both ends. The tag is only sent to servers that advertise support for
+		// it, and only inside channels and queries.
+		default: "on",
 	},
 	links: {
 		default: true,
