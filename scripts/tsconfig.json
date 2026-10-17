@@ -1,0 +1,13 @@
+{
+  /* The one-off migration and import scripts are run with ts-node, never bundled,
+     so they emit nothing. This project exists mainly so eslint's type-aware rules
+     can see them — without it `eslint .` fails with a parser error on every file
+     in here. */
+  "extends": "../tsconfig.base.json",
+  "include": ["./*.ts", "../shared/"],
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"],
+    "noImplicitAny": false
+  }
+}
