@@ -296,6 +296,11 @@ module.exports = {
 	// - `text`: Messages per network and channel will be stored as text files.
 	//   **Messages will not be reloaded on restart.**
 	// - `sqlite`: Messages are stored in SQLite database files, one per user.
+	// - `mariadb`: Messages are stored in a MariaDB (or MySQL) server, configured
+	//   with the `mariadb` key below. Unlike `sqlite`, queries do not block the
+	//   server while they run, so this scales to very large histories and to
+	//   multiple concurrent users. Only one of `sqlite` and `mariadb` may be
+	//   enabled at a time, since both act as the message provider.
 	//
 	// Logging can be disabled globally by setting this value to an empty array
 	// `[]`. Logging is also controlled per user individually in the `log` key of
@@ -304,10 +309,41 @@ module.exports = {
 	// This value is set to `["sqlite", "text"]` by default.
 	messageStorage: ["sqlite", "text"],
 
+	// ### `mariadb`
+
+	// Connection details used when `mariadb` is listed in `messageStorage`.
+
+	// The Lounge keeps everything inside the database named here and never
+	// changes server-level settings, so this may point at a MariaDB instance
+	// shared with other applications. The user needs `CREATE`, `ALTER`, `INDEX`,
+	// `SELECT`, `INSERT` and `DELETE` on that database and nothing more.
+	//
+	// The available keys for the `mariadb` object are:
+	//
+	// - `host`: hostname or IP of the MariaDB server.
+	// - `port`: port the server listens on.
+	// - `user`, `password`: credentials to connect with.
+	// - `database`: database (schema) that holds the message tables.
+	// - `connectionLimit`: maximum pooled connections held open. The pool is
+	//   process-wide, so this is a budget shared by every user rather than a
+	//   per-user allowance — a busy multi-user instance may want it raised.
+	// - `ssl`: set to `true` to require TLS using the system CA store, or an
+	//   object of Node TLS options. Omit to connect without TLS.
+	mariadb: {
+		host: "localhost",
+		port: 3306,
+		user: "thelounge",
+		password: "",
+		database: "thelounge",
+		connectionLimit: 10,
+	},
+
 	// ### `storagePolicy`
 
-	// When the sqlite storage is in use, control the maximum storage duration.
-	// A background task will periodically clean up messages older than the limit.
+	// When a message provider (`sqlite` or `mariadb`) is in use, control the
+	// maximum storage duration. A background task will periodically clean up
+	// messages older than the limit, along with any reactions left pointing at
+	// the messages it removed.
 
 	// The available keys for the `storagePolicy` object are:
 	//

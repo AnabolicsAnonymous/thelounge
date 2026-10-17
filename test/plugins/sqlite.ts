@@ -129,18 +129,18 @@ describe("SQLite unit tests", function () {
 		store._enable(":memory:");
 	});
 
-	afterEach(function () {
-		store.close();
+	afterEach(async function () {
+		await store.close();
 	});
 
-	it("deletes messages when asked to", function () {
+	it("deletes messages when asked to", async function () {
 		const baseDate = new Date();
 
 		const net = {uuid: "testnet"} as any;
 		const chan = {name: "#channel"} as any;
 
 		for (let i = 0; i < 14; ++i) {
-			store.index(
+			await store.index(
 				net,
 				chan,
 				new Msg({
@@ -161,25 +161,25 @@ describe("SQLite unit tests", function () {
 		expect(deleted).to.equal(limit, "number of deleted messages doesn't match");
 
 		let id = 0;
-		let messages = store.getMessages(net, chan, () => id++);
+		let messages = await store.getMessages(net, chan, () => id++);
 		expect(messages.find((m) => m.text === "msg 13")).to.be.undefined; // oldest gets deleted first
 
 		// let's test if it properly cleans now
 		delReq.limit = 100;
 		deleted = store.deleteMessages(delReq);
 		expect(deleted).to.equal(11, "number of deleted messages doesn't match");
-		messages = store.getMessages(net, chan, () => id++);
+		messages = await store.getMessages(net, chan, () => id++);
 		expect(messages.map((m) => m.text)).to.have.ordered.members(["msg 1", "msg 0"]);
 	});
 
-	it("deletes only the types it should", function () {
+	it("deletes only the types it should", async function () {
 		const baseDate = new Date();
 
 		const net = {uuid: "testnet"} as any;
 		const chan = {name: "#channel"} as any;
 
 		for (let i = 0; i < 6; ++i) {
-			store.index(
+			await store.index(
 				net,
 				chan,
 				new Msg({
@@ -207,7 +207,7 @@ describe("SQLite unit tests", function () {
 		expect(deleted).to.equal(3, "number of deleted messages doesn't match");
 
 		let id = 0;
-		let messages = store.getMessages(net, chan, () => id++);
+		let messages = await store.getMessages(net, chan, () => id++);
 		expect(messages.map((m) => m.type)).to.have.ordered.members([
 			MessageType.MESSAGE,
 			MessageType.PART,
@@ -221,7 +221,7 @@ describe("SQLite unit tests", function () {
 		];
 		deleted = store.deleteMessages(delReq);
 		expect(deleted).to.equal(2, "number of deleted messages doesn't match");
-		messages = store.getMessages(net, chan, () => id++);
+		messages = await store.getMessages(net, chan, () => id++);
 		expect(messages.map((m) => m.type)).to.have.ordered.members([MessageType.AWAY]);
 	});
 });
@@ -254,9 +254,9 @@ describe("SQLite Message Storage", function () {
 		expect(store.isEnabled).to.be.true;
 	});
 
-	it("should resolve an empty array when disabled", function () {
+	it("should resolve an empty array when disabled", async function () {
 		store.isEnabled = false;
-		const messages = store.getMessages(null as any, null as any, null as any);
+		const messages = await store.getMessages(null as any, null as any, null as any);
 		expect(messages).to.be.empty;
 		store.isEnabled = true;
 	});
@@ -275,8 +275,8 @@ describe("SQLite Message Storage", function () {
 		expect(row).to.not.be.undefined;
 	});
 
-	it("should store a message", function () {
-		store.index(
+	it("should store a message", async function () {
+		await store.index(
 			{
 				uuid: "this-is-a-network-guid",
 			} as any,
@@ -290,9 +290,9 @@ describe("SQLite Message Storage", function () {
 		);
 	});
 
-	it("should retrieve previously stored message", function () {
+	it("should retrieve previously stored message", async function () {
 		let msgid = 0;
-		const messages = store.getMessages(
+		const messages = await store.getMessages(
 			{
 				uuid: "this-is-a-network-guid",
 			} as any,
@@ -308,14 +308,14 @@ describe("SQLite Message Storage", function () {
 		expect(msg.time.getTime()).to.equal(123456789);
 	});
 
-	it("should retrieve latest LIMIT messages in order", function () {
+	it("should retrieve latest LIMIT messages in order", async function () {
 		const originalMaxHistory = Config.values.maxHistory;
 
 		try {
 			Config.values.maxHistory = 2;
 
 			for (let i = 0; i < 200; ++i) {
-				store.index(
+				await store.index(
 					{uuid: "retrieval-order-test-network"} as any,
 					{name: "#channel"} as any,
 					new Msg({
@@ -326,7 +326,7 @@ describe("SQLite Message Storage", function () {
 			}
 
 			let msgId = 0;
-			const messages = store.getMessages(
+			const messages = await store.getMessages(
 				{uuid: "retrieval-order-test-network"} as any,
 				{name: "#channel"} as any,
 				() => msgId++
@@ -349,13 +349,13 @@ describe("SQLite Message Storage", function () {
 		expect(details).to.not.include("TEMP B-TREE");
 	});
 
-	it("should search messages", function () {
+	it("should search messages", async function () {
 		const originalMaxHistory = Config.values.maxHistory;
 
 		try {
 			Config.values.maxHistory = 2;
 
-			const search = store.search({
+			const search = await store.search({
 				searchTerm: "msg",
 				networkUuid: "retrieval-order-test-network",
 				channelName: "",
@@ -374,9 +374,9 @@ describe("SQLite Message Storage", function () {
 		}
 	});
 
-	it("should search messages with escaped wildcards", function () {
-		function assertResults(query: string, expected: string[]) {
-			const search = store.search({
+	it("should search messages with escaped wildcards", async function () {
+		async function assertResults(query: string, expected: string[]) {
+			const search = await store.search({
 				searchTerm: query,
 				networkUuid: "this-is-a-network-guid2",
 				channelName: "",
@@ -390,7 +390,7 @@ describe("SQLite Message Storage", function () {
 		try {
 			Config.values.maxHistory = 3;
 
-			store.index(
+			await store.index(
 				{uuid: "this-is-a-network-guid2"} as any,
 				{name: "#channel"} as any,
 				new Msg({
@@ -399,7 +399,7 @@ describe("SQLite Message Storage", function () {
 				} as any)
 			);
 
-			store.index(
+			await store.index(
 				{uuid: "this-is-a-network-guid2"} as any,
 				{name: "#channel"} as any,
 				new Msg({
@@ -408,7 +408,7 @@ describe("SQLite Message Storage", function () {
 				} as any)
 			);
 
-			store.index(
+			await store.index(
 				{uuid: "this-is-a-network-guid2"} as any,
 				{name: "#channel"} as any,
 				new Msg({
@@ -417,14 +417,30 @@ describe("SQLite Message Storage", function () {
 				} as any)
 			);
 
-			assertResults("foo", ["foo % bar _ baz", "foo bar x baz"]);
-			assertResults("%", ["foo % bar _ baz"]);
-			assertResults("foo % bar ", ["foo % bar _ baz"]);
-			assertResults("_", ["foo % bar _ baz"]);
-			assertResults("bar _ baz", ["foo % bar _ baz"]);
-			assertResults("%%", []);
-			assertResults("@%", []);
-			assertResults("@", ["bar @ baz"]);
+			await assertResults("foo", ["foo % bar _ baz", "foo bar x baz"]);
+
+			// A query that is nothing but punctuation has no full-text tokens, so
+			// it takes the LIKE path and keeps matching the literal character.
+			await assertResults("%", ["foo % bar _ baz"]);
+			await assertResults("_", ["foo % bar _ baz"]);
+			await assertResults("@", ["bar @ baz"]);
+
+			// Wildcards must never reach SQL as wildcards, on either path.
+			await assertResults("%%", []);
+			await assertResults("@%", []);
+
+			// Full-text search tokenises on punctuation, so this is the phrase
+			// "foo bar" and matches both messages. The old LIKE implementation
+			// compared the '%' literally and matched only the first. Deliberate
+			// change: word search is what makes this fast, and it is the same
+			// behaviour the FTS-backed clients (soju, halloy) already give.
+			await assertResults("foo % bar ", ["foo % bar _ baz", "foo bar x baz"]);
+
+			// Adjacency still matters: "bar _ baz" is the phrase "bar baz". It
+			// matches both messages where those tokens sit next to each other once
+			// punctuation is dropped, but not "foo bar x baz", where "x" separates
+			// them.
+			await assertResults("bar _ baz", ["foo % bar _ baz", "bar @ baz"]);
 		} finally {
 			Config.values.maxHistory = originalMaxHistory;
 		}
@@ -443,9 +459,112 @@ describe("SQLite Message Storage", function () {
 		}
 	});
 
-	it("should close database", function () {
-		store.close();
+	it("should close database", async function () {
+		await store.close();
 		expect(fs.existsSync(expectedPath)).to.be.true;
+	});
+});
+
+describe("SQLite reactions", function () {
+	let store: MessageStorage;
+	const net = {uuid: "reaction-net"} as any;
+	const chan = {name: "#Reactions"} as any;
+
+	beforeEach(function () {
+		store = new MessageStorage("testUser");
+		store._enable(":memory:");
+	});
+
+	afterEach(async function () {
+		await store.close();
+	});
+
+	it("stores a reaction and reads it back keyed by message", async function () {
+		await store.addReaction(net, chan, {
+			target: "msgid-1",
+			reaction: "\u{1F525}",
+			nick: "alice",
+			time: 1000,
+		});
+
+		const byTarget = await store.getReactions(net, chan, ["msgid-1"]);
+		expect(byTarget.get("msgid-1")).to.have.lengthOf(1);
+		expect(byTarget.get("msgid-1")![0].nick).to.equal("alice");
+		expect(byTarget.get("msgid-1")![0].reaction).to.equal("\u{1F525}");
+	});
+
+	it("is idempotent: reacting twice with the same emoji counts once", async function () {
+		for (let i = 0; i < 3; i++) {
+			await store.addReaction(net, chan, {
+				target: "msgid-1",
+				reaction: "\u{1F44D}",
+				nick: "alice",
+				time: 1000 + i,
+			});
+		}
+
+		const byTarget = await store.getReactions(net, chan, ["msgid-1"]);
+		expect(byTarget.get("msgid-1")).to.have.lengthOf(1);
+	});
+
+	it("keeps different nicks and different emoji apart", async function () {
+		await store.addReaction(net, chan, {target: "m", reaction: "a", nick: "alice", time: 1});
+		await store.addReaction(net, chan, {target: "m", reaction: "a", nick: "bob", time: 2});
+		await store.addReaction(net, chan, {target: "m", reaction: "b", nick: "alice", time: 3});
+
+		const byTarget = await store.getReactions(net, chan, ["m"]);
+		expect(byTarget.get("m")).to.have.lengthOf(3);
+	});
+
+	it("returns reactions oldest first, which is the display order", async function () {
+		await store.addReaction(net, chan, {target: "m", reaction: "b", nick: "bob", time: 200});
+		await store.addReaction(net, chan, {target: "m", reaction: "a", nick: "alice", time: 100});
+
+		const list = (await store.getReactions(net, chan, ["m"])).get("m")!;
+		expect(list.map((r) => r.reaction)).to.deep.equal(["a", "b"]);
+	});
+
+	it("removes only the one reaction asked for", async function () {
+		await store.addReaction(net, chan, {target: "m", reaction: "a", nick: "alice", time: 1});
+		await store.addReaction(net, chan, {target: "m", reaction: "b", nick: "alice", time: 2});
+
+		await store.removeReaction(net, chan, "m", "alice", "a");
+
+		const list = (await store.getReactions(net, chan, ["m"])).get("m")!;
+		expect(list.map((r) => r.reaction)).to.deep.equal(["b"]);
+	});
+
+	it("removing something that was never there is not an error", async function () {
+		await store.removeReaction(net, chan, "nope", "nobody", "x");
+		const byTarget = await store.getReactions(net, chan, ["nope"]);
+		expect(byTarget.size).to.equal(0);
+	});
+
+	it("scopes reactions to a channel", async function () {
+		await store.addReaction(net, chan, {target: "m", reaction: "a", nick: "alice", time: 1});
+
+		const other = await store.getReactions(net, {name: "#elsewhere"} as any, ["m"]);
+		expect(other.size).to.equal(0);
+	});
+
+	it("groups a large batch of ids without truncating", async function () {
+		for (let i = 0; i < 50; i++) {
+			await store.addReaction(net, chan, {
+				target: "msg-" + i,
+				reaction: "x",
+				nick: "alice",
+				time: i,
+			});
+		}
+
+		const ids = Array.from({length: 50}, (_, i) => "msg-" + i);
+		const byTarget = await store.getReactions(net, chan, ids);
+		expect(byTarget.size).to.equal(50);
+	});
+
+	it("returns nothing for an empty id list rather than querying", async function () {
+		const byTarget = await store.getReactions(net, chan, []);
+		expect(byTarget.size).to.equal(0);
 	});
 });
 

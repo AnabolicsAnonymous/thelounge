@@ -1,10 +1,17 @@
 import _ from "lodash";
 import {MessageType, LinkPreview, UserInMessage} from "../../shared/types/msg";
+import type {Reaction} from "../../shared/types/reaction";
 
 class Msg {
 	from!: UserInMessage;
 	id!: number;
+	// Row id in the message store, set only on messages that came back out of it
+	// (currently search results). See SharedMsg.dbId.
+	dbId?: number;
 	msgid?: string;
+	// Reactions attached to this message. Kept here rather than in a side map so
+	// they travel with the message to the client and survive a reconnect.
+	reactions?: Reaction[];
 	replyTo?: string;
 	replyToNick?: string;
 	replyToText?: string;

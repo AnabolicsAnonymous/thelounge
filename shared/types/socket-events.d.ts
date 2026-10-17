@@ -6,7 +6,12 @@ import {SharedMsg, LinkPreview} from "./msg";
 import {SharedUser} from "./user";
 import {SharedChangelogData} from "./changelog";
 import {SharedConfiguration, LockedSharedConfiguration} from "./config";
-import {SearchResponse, SearchQuery} from "./storage";
+import {
+	SearchResponse,
+	SearchQuery,
+	MessageContextRequest,
+	MessageContextResponse,
+} from "./storage";
 
 type Session = {
 	current: boolean;
@@ -92,6 +97,18 @@ interface ServerToClientEvents {
 	init: EventHandler<{active: number; networks: SharedNetwork[]; token?: string}>;
 
 	"search:results": (response: SearchResponse) => void;
+
+	"msg:context": (response: MessageContextResponse) => void;
+
+	reaction: EventHandler<{
+		network: string;
+		chan: number;
+		target: string;
+		nick: string;
+		reaction: string;
+		removed: boolean;
+		time: number;
+	}>;
 
 	quit: EventHandler<{network: string}>;
 
@@ -186,7 +203,19 @@ interface ClientToServerEvents {
 
 	search: EventHandler<SearchQuery>;
 
+	// Ask for a message plus the conversation around it, identified by its row id
+	// in the message store (SharedMsg.dbId) or, failing that, its msgid.
+	"msg:context": EventHandler<MessageContextRequest>;
+
 	typing: EventHandler<{target: number; status: TypingStatus}>;
+
+	// Add or take back a reaction on a message, identified by its msgid.
+	"reaction:send": EventHandler<{
+		target: number;
+		msgid: string;
+		reaction: string;
+		remove?: boolean;
+	}>;
 }
 
 interface InterServerEvents {}

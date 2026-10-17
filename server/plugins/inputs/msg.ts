@@ -82,7 +82,7 @@ const input: PluginInputHandler = function (network, chan, cmd, args, extras) {
 				index: network.addChannel(newChan),
 			});
 			this.save();
-			newChan.loadMessages(this, network);
+			void newChan.loadMessages(this, network);
 		}
 	}
 
@@ -102,7 +102,9 @@ const input: PluginInputHandler = function (network, chan, cmd, args, extras) {
 
 	const replyTo = extras?.replyTo;
 	const replyTags =
-		replyTo && network.serverOptions.supportsReply ? {"+reply": replyTo} : undefined;
+		replyTo && network.serverOptions.replyTag
+			? {[network.serverOptions.replyTag]: replyTo}
+			: undefined;
 
 	const lines = msg.split(/\r?\n/);
 

@@ -1,4 +1,5 @@
-import {mkdirSync, appendFileSync} from "fs";
+import {mkdirSync} from "fs";
+import {appendFile} from "fs/promises";
 import path from "path";
 import filenamify from "filenamify";
 
@@ -13,20 +14,55 @@ class TextFileMessageStorage implements MessageStorage {
 	isEnabled: boolean;
 	username: string;
 
+	// appendFile() gives no ordering guarantee between overlapping calls, and two
+	// messages can easily land in the same channel within one tick. Chaining the
+	// writes per file keeps them in arrival order without blocking the event loop
+	// the way appendFileSync did.
+	private writeQueues: Map<string, Promise<void>>;
+
 	constructor(username: string) {
 		this.username = username;
 		this.isEnabled = false;
+		this.writeQueues = new Map();
 	}
 
 	enable() {
 		this.isEnabled = true;
 	}
 
-	close() {
+	async close() {
 		this.isEnabled = false;
+
+		// Don't drop log lines that are still in flight on shutdown.
+		await Promise.allSettled(this.writeQueues.values());
+		this.writeQueues.clear();
 	}
 
-	index(network: Network, channel: Channel, msg: Message) {
+	private enqueueWrite(file: string, line: string): Promise<void> {
+		const previous = this.writeQueues.get(file) ?? Promise.resolve();
+		const next = previous
+			.catch(() => undefined) // a failed write must not poison the rest of the queue
+			.then(() => appendFile(file, line));
+
+		this.writeQueues.set(file, next);
+
+		// Keep the map from growing without bound: once this write is the last one
+		// standing for the file, forget it.
+		//
+		// `finally` returns a *new* promise that adopts `next`'s rejection, so it
+		// needs its own handler even though `next` itself is handled by the caller.
+		// Without one, a failed write (ENOSPC, EIO, EROFS on the log volume) is an
+		// unhandled rejection, which terminates the process under Node's default.
+		next.finally(() => {
+			if (this.writeQueues.get(file) === next) {
+				this.writeQueues.delete(file);
+			}
+		}).catch(() => undefined);
+
+		return next;
+	}
+
+	async index(network: Network, channel: Channel, msg: Message) {
 		if (!this.isEnabled) {
 			return;
 		}
@@ -100,17 +136,18 @@ class TextFileMessageStorage implements MessageStorage {
 
 		line += "\n";
 
-		appendFileSync(
+		await this.enqueueWrite(
 			path.join(logPath, TextFileMessageStorage.getChannelFileName(channel)),
 			line
 		);
 	}
 
-	deleteChannel() {
+	async deleteChannel() {
 		// Not implemented for text log files
 	}
 
-	getMessages(): Message[] {
+	// eslint-disable-next-line @typescript-eslint/require-await
+	async getMessages(): Promise<Message[]> {
 		// Not implemented for text log files
 		// They do not contain enough data to fully re-create message objects
 		// Use sqlite storage instead

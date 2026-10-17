@@ -9,6 +9,7 @@ const projects = defineConfig({
 			"./server/tsconfig.json",
 			"./shared/tsconfig.json",
 			"./test/tsconfig.json",
+			"./scripts/tsconfig.json",
 		],
 	},
 }).parserOptions.project;
@@ -180,6 +181,16 @@ module.exports = defineConfig({
 				...tsRules,
 				...tsRulesTemp,
 				...tsTestRulesTemp,
+			},
+		},
+		{
+			// The migration and import scripts are operator CLI tools: printing to
+			// the terminal is their entire user interface, and process.exit is how
+			// they report failure to a shell.
+			files: ["./scripts/*.ts"],
+			rules: {
+				"no-console": "off",
+				"no-process-exit": "off",
 			},
 		},
 	],

@@ -20,6 +20,10 @@ export type SharedServerOptions = {
 	PREFIX: SharedPrefix;
 	NETWORK: string;
 	supportsReply: boolean;
+	// Whether the network relays the client-only tags reactions ride on. The
+	// client hides the reaction affordances when it does not; inbound reactions
+	// are still accepted either way, since the sending client picks the tag.
+	supportsReact: boolean;
 	MONITOR: number | null;
 };
 

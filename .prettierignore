@@ -25,5 +25,8 @@ yarn.lock
 .gitattributes
 .browserslistrc
 .node-version
+.yarnrc
+.dockerignore
 
 *.css
+*.sql

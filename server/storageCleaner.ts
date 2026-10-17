@@ -1,6 +1,5 @@
-import SqliteMessageStorage from "./plugins/messageStorage/sqlite";
 import Config from "./config";
-import {DeletionRequest} from "./plugins/messageStorage/types";
+import {DeletionRequest, SearchableMessageStorage} from "./plugins/messageStorage/types";
 import log from "./log";
 import {MessageType} from "../shared/types/msg";
 
@@ -24,7 +23,7 @@ const status_types = [
 ];
 
 export class StorageCleaner {
-	db: SqliteMessageStorage;
+	db: SearchableMessageStorage;
 	olderThanDays: number;
 	messageTypes: MessageType[] | null;
 	limit: number;
@@ -32,7 +31,7 @@ export class StorageCleaner {
 	errCount: number;
 	isStopped: boolean;
 
-	constructor(db: SqliteMessageStorage) {
+	constructor(db: SearchableMessageStorage) {
 		this.errCount = 0;
 		this.isStopped = true;
 		this.db = db;
@@ -61,7 +60,7 @@ export class StorageCleaner {
 		};
 	}
 
-	runDeletesNoLimit(): number {
+	async runDeletesNoLimit(): Promise<number> {
 		if (!Config.values.storagePolicy.enabled) {
 			// this is meant to be used by cli tools, so we guard against this
 			throw new Error("storage policy is disabled");
@@ -72,7 +71,7 @@ export class StorageCleaner {
 		return this.db.deleteMessages(req);
 	}
 
-	private runDeletes() {
+	private async runDeletes() {
 		if (this.isStopped) {
 			return;
 		}
@@ -88,7 +87,10 @@ export class StorageCleaner {
 		let num_deleted = 0;
 
 		try {
-			num_deleted = this.db.deleteMessages(req);
+			// Awaited: the mariadb backend deletes over a socket, and comparing a
+			// pending promise against req.limit below would always be false and
+			// reschedule at the 5s "there is more to do" cadence forever.
+			num_deleted = await this.db.deleteMessages(req);
 			this.errCount = 0; // reset when it works
 		} catch (err: any) {
 			this.errCount++;
@@ -115,12 +117,10 @@ export class StorageCleaner {
 
 	private schedule(ms: number) {
 		this.ticker = setTimeout(() => {
-			try {
-				this.runDeletes();
-			} catch (err) {
-				log.error("storageCleaner: unexpected failure");
-				throw err;
-			}
+			this.runDeletes().catch((err) => {
+				log.error("storageCleaner: unexpected failure", String(err));
+				this.stop();
+			});
 		}, ms);
 	}
 

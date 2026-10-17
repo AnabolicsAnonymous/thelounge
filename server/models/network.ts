@@ -129,6 +129,18 @@ class Network {
 		PREFIX: Prefix;
 		NETWORK: string;
 		supportsReply: boolean;
+		// Which tag name this server actually accepts for replies. The ratified
+		// name is "+reply", but servers that implemented it while it was still a
+		// draft advertise "+draft/reply" instead, and a client that assumes one
+		// name silently loses the tag on the other. Null when neither is relayed.
+		replyTag: string | null;
+		// Whether the server relays the +draft/react client tag. Servers advertise
+		// what they strip via CLIENTTAGDENY; a server that allowlists only the tags
+		// it has modules for will drop react if it has none.
+		supportsReact: boolean;
+		// Raw CLIENTTAGDENY as advertised, so /caps can explain the two above
+		// instead of leaving them as unexplained booleans.
+		clientTagDeny: string[];
 		MONITOR: number | null;
 	};
 
@@ -168,6 +180,9 @@ class Network {
 				]),
 				NETWORK: "",
 				supportsReply: false,
+				replyTag: null,
+				supportsReact: false,
+				clientTagDeny: [],
 				MONITOR: null,
 			},
 

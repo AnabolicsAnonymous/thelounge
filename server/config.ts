@@ -83,6 +83,22 @@ type StoragePolicy = {
 	deletionPolicy: "statusOnly" | "everything";
 };
 
+// Connection details for the mariadb message store. Everything the backend needs
+// lives inside its own database, so this can point at a MariaDB instance shared
+// with other applications without requiring any server-level configuration.
+export type MariaDbConfig = {
+	host: string;
+	port: number;
+	user: string;
+	password: string;
+	database: string;
+	// Upper bound on pooled connections. One process serves every user, so this
+	// is shared across them.
+	connectionLimit: number;
+	// Optional TLS. `true` uses the system CA store.
+	ssl?: boolean | Record<string, unknown>;
+};
+
 export type ConfigType = {
 	public: boolean;
 	host: string | undefined;
@@ -105,6 +121,7 @@ export type ConfigType = {
 	lockNetwork: boolean;
 	messageStorage: string[];
 	storagePolicy: StoragePolicy;
+	mariadb: MariaDbConfig;
 	useHexIp: boolean;
 	webirc?: WebIRC;
 	identd: Identd;
