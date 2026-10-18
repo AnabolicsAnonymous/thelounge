@@ -2,10 +2,12 @@ import socket from "../socket";
 import {store} from "../store";
 
 // https://ircv3.net/specs/client-tags/typing#format
-// The spec suggests we "SHOULD" use 6 seconds for active and 30 for timeout,
-// but that feels fairly long. The spec is more what you'd call 'guidelines' than actual rules.
-const ACTIVE_TIMEOUT_MS = 4_000;
-const PAUSED_TIMEOUT_MS = 20_000;
+// The spec's 6s/30s look generous, but senders refresh "active" only every 3s
+// (TYPING_THROTTLE_MS in ChatInput.vue). Expiring after 4s leaves one second of
+// slack, so any jitter between a refresh and its arrival drops the indicator and
+// re-adds it a moment later. Following the spec removes that flicker.
+const ACTIVE_TIMEOUT_MS = 6_000;
+const PAUSED_TIMEOUT_MS = 30_000;
 
 const typingTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
 

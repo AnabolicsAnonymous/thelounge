@@ -40,6 +40,22 @@ export type ClientSession = {
 	token: string;
 };
 
+// Which edge of the loaded window the outstanding context request extends. An
+// initial window, a "show older" and a "show newer" all come back as the same
+// shape, so the direction has to be remembered from when the request went out.
+export type MessageContextDirection = "initial" | "older" | "newer";
+
+export type MessageContextState = {
+	chanId: number;
+	requestId: number;
+	direction: MessageContextDirection;
+	anchorDbId: number | null;
+	messages: ClientMessage[];
+	loading: boolean;
+	atOldest: boolean;
+	atNewest: boolean;
+} | null;
+
 export type State = {
 	appLoaded: boolean;
 	activeChannel?: NetChan;
@@ -80,6 +96,23 @@ export type State = {
 		results: ClientMessage[];
 	} | null;
 	messageSearchPendingQuery: SearchQuery | null;
+	// The query the results currently in the store belong to, with the offset of
+	// the last page fetched. Re-entering the search view with the same query
+	// reuses the results instead of paying for the search again, which on a
+	// multi-million row store is seconds, not milliseconds.
+	messageSearchLastQuery: SearchQuery | null;
+	// Rows the store returned for the most recent page. "More available" cannot
+	// be derived from the accumulated result count: a zero-row page still
+	// replaces messageSearchResults with a new object, so a length-based check
+	// re-runs against an unchanged length and stays true for ever.
+	messageSearchPageSize: number | null;
+	// The store gave up on the last page (statement timeout), so the results are
+	// an incomplete answer rather than the whole one.
+	messageSearchPartial: boolean;
+	// Display id of the result the user jumped from, so returning to the search
+	// view can put them back where they were rather than at the bottom.
+	messageSearchJumpedTo: number | null;
+	messageContext: MessageContextState;
 	searchEnabled: boolean;
 };
 
@@ -105,6 +138,11 @@ const state = (): State => ({
 	serverHasSettings: false,
 	messageSearchResults: null,
 	messageSearchPendingQuery: null,
+	messageSearchLastQuery: null,
+	messageSearchPageSize: null,
+	messageSearchPartial: false,
+	messageSearchJumpedTo: null,
+	messageContext: null,
 	searchEnabled: false,
 });
 
@@ -230,7 +268,27 @@ type Mutations = {
 	messageSearchPendingQuery(state: State, value: State["messageSearchPendingQuery"]): void;
 	messageSearchResults(state: State, value: State["messageSearchResults"]): void;
 	addMessageSearchResults(state: State, value: NonNullable<State["messageSearchResults"]>): void;
+	messageSearchLastQuery(state: State, value: State["messageSearchLastQuery"]): void;
+	messageSearchPageSize(state: State, value: State["messageSearchPageSize"]): void;
+	messageSearchPartial(state: State, value: State["messageSearchPartial"]): void;
+	messageSearchJumpedTo(state: State, value: State["messageSearchJumpedTo"]): void;
+	messageContext(state: State, value: State["messageContext"]): void;
+	clearMessageContext(state: State): void;
+	messageContextPending(
+		state: State,
+		value: {requestId: number; direction: MessageContextDirection}
+	): void;
+	prependMessageContext(state: State, value: {messages: ClientMessage[]; atEnd: boolean}): void;
+	appendMessageContext(state: State, value: {messages: ClientMessage[]; atEnd: boolean}): void;
 };
+
+// Messages already loaded win: the overlapping row is the same message, and
+// replacing it would hand Vue a new display id for a node it is already showing.
+function withoutKnownMessages(known: ClientMessage[], incoming: ClientMessage[]) {
+	const seen = new Set(known.map((msg) => msg.dbId).filter((dbId) => dbId !== undefined));
+
+	return incoming.filter((msg) => msg.dbId === undefined || !seen.has(msg.dbId));
+}
 
 const mutations: Mutations = {
 	appLoaded(state) {
@@ -325,6 +383,70 @@ const mutations: Mutations = {
 
 		state.messageSearchResults = {
 			results,
+		};
+	},
+	messageSearchLastQuery(state, value) {
+		state.messageSearchLastQuery = value;
+	},
+	messageSearchPageSize(state, value) {
+		state.messageSearchPageSize = value;
+	},
+	messageSearchPartial(state, value) {
+		state.messageSearchPartial = value;
+	},
+	messageSearchJumpedTo(state, value) {
+		state.messageSearchJumpedTo = value;
+	},
+	messageContext(state, value) {
+		state.messageContext = value;
+	},
+	clearMessageContext(state) {
+		state.messageContext = null;
+	},
+	messageContextPending(state, value) {
+		if (!state.messageContext) {
+			return;
+		}
+
+		state.messageContext = {
+			...state.messageContext,
+			requestId: value.requestId,
+			direction: value.direction,
+			loading: true,
+		};
+	},
+	prependMessageContext(state, value) {
+		if (!state.messageContext) {
+			return;
+		}
+
+		const context = state.messageContext;
+
+		state.messageContext = {
+			...context,
+			messages: [
+				...withoutKnownMessages(context.messages, value.messages),
+				...context.messages,
+			],
+			loading: false,
+			atOldest: value.atEnd || context.atOldest,
+		};
+	},
+	appendMessageContext(state, value) {
+		if (!state.messageContext) {
+			return;
+		}
+
+		const context = state.messageContext;
+
+		state.messageContext = {
+			...context,
+			messages: [
+				...context.messages,
+				...withoutKnownMessages(context.messages, value.messages),
+			],
+			loading: false,
+			atNewest: value.atEnd || context.atNewest,
 		};
 	},
 };

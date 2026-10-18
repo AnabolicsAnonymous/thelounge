@@ -257,7 +257,25 @@ export default <IrcEventHandler>function (irc, network) {
 		}
 
 		network.serverOptions.NETWORK = data.options.NETWORK;
-		network.serverOptions.supportsReply = irc.network.supportsTag("reply");
+		// supportsTag() takes the name without the leading '+' and consults the
+		// server's CLIENTTAGDENY. Try the ratified name first, then the draft one:
+		// servers that shipped +reply before ratification advertise only
+		// "draft/reply", and assuming a single name loses the tag on half of them.
+		network.serverOptions.replyTag = irc.network.supportsTag("reply")
+			? "+reply"
+			: irc.network.supportsTag("draft/reply")
+			? "+draft/reply"
+			: null;
+		network.serverOptions.supportsReply = network.serverOptions.replyTag !== null;
+		// Gating the reaction UI on this keeps it hidden on servers that would
+		// silently drop the tag, rather than letting reactions vanish into nothing.
+		network.serverOptions.supportsReact = irc.network.supportsTag("draft/react");
+		// Not in irc-framework's option typings, but it parses the ISUPPORT token
+		// into an array all the same.
+		network.serverOptions.clientTagDeny =
+			((irc.network.options as Record<string, unknown>).CLIENTTAGDENY as
+				| string[]
+				| undefined) ?? [];
 		network.serverOptions.MONITOR = parseMonitorLimit(data.options.MONITOR);
 		syncMonitorList();
 

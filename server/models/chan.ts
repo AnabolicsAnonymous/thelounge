@@ -269,15 +269,15 @@ class Chan {
 		}
 
 		for (const messageStorage of client.messageStorage) {
-			try {
-				messageStorage.index(target.network, targetChannel, msg);
-			} catch (e: any) {
-				log.error(e);
-			}
+			messageStorage.index(target.network, targetChannel, msg).catch((e: any) => {
+				// Never log the driver error object itself: a mariadb error embeds the
+				// failing statement and its bound parameters, i.e. the message text.
+				log.error(e.sqlMessage ?? e.message);
+			});
 		}
 	}
 
-	loadMessages(client: Client, network: Network) {
+	async loadMessages(client: Client, network: Network) {
 		if (!this.isLoggable()) {
 			return;
 		}
@@ -301,7 +301,7 @@ class Chan {
 		}
 
 		try {
-			const messages = client.messageProvider.getMessages(
+			const messages = await client.messageProvider.getMessages(
 				network,
 				this,
 				() => client.idMsg++
@@ -314,6 +314,16 @@ class Chan {
 
 				return;
 			}
+
+			// Reactions live beside the messages, so they have to be reattached when
+			// history is loaded or they would only ever appear on messages that
+			// arrived while this session was open.
+			//
+			// Deliberately its own try/catch rather than sharing the one around the
+			// message load: reactions are decoration, and letting a failed reaction
+			// query throw past the assignment below would open the channel with no
+			// history at all.
+			await attachReactions(client, network, this, messages);
 
 			this.messages = messages.concat(this.messages);
 
@@ -333,7 +343,53 @@ class Chan {
 				requestZncPlayback(this, network, from);
 			}
 		} catch (err: any) {
-			log.error(`Failed to load messages for ${client.name}: ${err.toString()}`);
+			// Same reason as index(): the stringified driver error carries the
+			// statement and its bound parameters.
+			log.error(
+				`Failed to load messages for ${client.name}: ${err.sqlMessage ?? err.message}`
+			);
+		}
+	}
+
+	// Keep the in-memory copy of a message in step with a reaction.
+	//
+	// Storing the reaction is not enough on its own: the stored copy is only read
+	// when the server first loads a channel's history, whereas a browser that
+	// reconnects is served this in-memory array. Without this a reaction would
+	// show up for whoever was watching and then vanish on their next reload.
+	applyReaction(target: string, nick: string, reaction: string, removed: boolean) {
+		const message = this.messages.find((m) => m.msgid === target);
+
+		if (!message) {
+			return;
+		}
+
+		if (!message.reactions) {
+			message.reactions = [];
+		}
+
+		// Folded, because both stores treat the nick of a reaction case-insensitively
+		// (sqlite COLLATE NOCASE, mariadb utf8mb4_unicode_ci) and keep the spelling
+		// they first saw. An exact compare here disagrees with the key the row is
+		// actually stored under: a nick that comes back from getReactions in a
+		// different case than the TAGMSG carries would be pushed a second time, so
+		// the chip counts one reaction twice and an unreact matches neither copy.
+		const folded = nick.toLowerCase();
+		const index = message.reactions.findIndex(
+			(r) => r.nick.toLowerCase() === folded && r.reaction === reaction
+		);
+
+		if (removed) {
+			if (index !== -1) {
+				message.reactions.splice(index, 1);
+			}
+
+			return;
+		}
+
+		// Reacting twice with the same emoji is one reaction, not two.
+		if (index === -1) {
+			message.reactions.push({target, reaction, nick, time: Date.now()});
 		}
 	}
 
@@ -343,6 +399,46 @@ class Chan {
 
 	setMuteStatus(muted: boolean) {
 		this.muted = !!muted;
+	}
+}
+
+// Attach stored reactions to a freshly loaded batch of messages.
+//
+// Shared with the "jump to message" context loader: a message reached by jumping
+// has to render identically to the same message in normal scrollback, and it
+// would not if only loadMessages did this.
+//
+// Never throws — reactions are decoration and must not be able to take the
+// messages down with them.
+export async function attachReactions(
+	client: Client,
+	network: Network,
+	channel: Chan,
+	messages: Msg[]
+) {
+	if (!client.messageProvider?.isEnabled) {
+		return;
+	}
+
+	try {
+		const msgids = messages.map((m) => m.msgid).filter((id): id is string => Boolean(id));
+
+		if (msgids.length === 0) {
+			return;
+		}
+
+		const reactions = await client.messageProvider.getReactions(network, channel, msgids);
+
+		for (const message of messages) {
+			const forMessage = message.msgid ? reactions.get(message.msgid) : undefined;
+
+			if (forMessage?.length) {
+				message.reactions = forMessage;
+			}
+		}
+	} catch (err: any) {
+		// Driver errors quote the failing statement and its parameters.
+		log.error(`Failed to load reactions for ${client.name}: ${err.sqlMessage ?? err.message}`);
 	}
 }
 

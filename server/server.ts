@@ -9,7 +9,7 @@ import colors from "./colors";
 import net from "net";
 
 import log from "./log";
-import Client from "./client";
+import Client, {MessageContextResponseWithError} from "./client";
 import ClientManager from "./clientManager";
 import Uploader from "./plugins/uploader";
 import Helper from "./helper";
@@ -19,6 +19,12 @@ import changelog from "./plugins/changelog";
 import inputs from "./plugins/inputs";
 import Auth from "./plugins/auth";
 import {VALID_TYPING_STATUSES} from "../shared/types/typing";
+import {
+	REACTION_TAG,
+	UNREACTION_TAG,
+	isValidReaction,
+	isValidReactionTarget,
+} from "../shared/types/reaction";
 import {injectServerConfig} from "./plugins/html-config";
 
 import themes from "./plugins/packages/themes";
@@ -276,9 +282,26 @@ export default async function (
 
 			log.info("Exiting...");
 
-			// Close all client and IRC connections
+			// Armed before anything is awaited. quit() now waits on the message
+			// stores closing, and mariadb's acquireTimeout is 120s, so a stalled
+			// database would otherwise stretch a bounded 3s shutdown into minutes.
+			suicideTimeout = setTimeout(() => process.exit(1), 3000);
+
+			// Close all client and IRC connections. Awaited, not fired and
+			// forgotten: quit() flushes buffered writes to disk and ends the
+			// mariadb pool, and server.close()'s callback runs on the next tick
+			// when no connections are open — process.exit(0) would beat the
+			// microtask and drop everything still in the queue.
 			if (manager) {
-				manager.clients.forEach((client) => client.quit());
+				const quits = await Promise.allSettled(
+					manager.clients.map((client) => client.quit())
+				);
+
+				for (const result of quits) {
+					if (result.status === "rejected") {
+						log.error(`Failed to shut a client down cleanly: ${String(result.reason)}`);
+					}
+				}
 			}
 
 			if (Config.values.prefetchStorage) {
@@ -286,9 +309,6 @@ export default async function (
 
 				(await import("./plugins/storage")).default.emptyDir();
 			}
-
-			// Forcefully exit after 3 seconds
-			suicideTimeout = setTimeout(() => process.exit(1), 3000);
 
 			// Close http server
 			server?.close(() => {
@@ -491,6 +511,81 @@ function initializeClient(
 		}
 
 		irc.tagmsg(chan.name, {"+typing": status});
+	});
+
+	// https://ircv3.net/specs/client-tags/react
+	socket.on("reaction:send", (data) => {
+		if (!_.isPlainObject(data)) {
+			return;
+		}
+
+		// The same target bound the inbound TAGMSG path applies. The two used to
+		// disagree — outbound took any non-empty string — so a msgid this server
+		// happily stored for your own reaction was rejected when the identical
+		// reaction came back from somebody else.
+		if (!isValidReaction(data.reaction) || !isValidReactionTarget(data.msgid)) {
+			return;
+		}
+
+		const target = client.find(data.target);
+
+		if (!target) {
+			return;
+		}
+
+		const {network, chan} = target;
+
+		if (chan.type !== ChanType.CHANNEL && chan.type !== ChanType.QUERY) {
+			return;
+		}
+
+		const irc = network.irc;
+
+		if (!irc?.network?.cap?.isEnabled("message-tags")) {
+			return;
+		}
+
+		// +reply is mandatory for a reaction: it names the message being reacted
+		// to. The spec forbids sending react and unreact together, so it is one or
+		// the other.
+		irc.tagmsg(chan.name, {
+			[network.serverOptions.replyTag ?? "+reply"]: data.msgid,
+			[data.remove ? UNREACTION_TAG : REACTION_TAG]: data.reaction,
+		});
+
+		// Record it ourselves rather than waiting for the server to echo the
+		// TAGMSG back. echo-message covers PRIVMSG; most servers do not echo
+		// TAGMSG, so relying on the round trip means your own reactions are never
+		// stored and disappear on the next history load. The storage writes are
+		// idempotent, so an echo that does arrive changes nothing.
+		const nick = irc.user.nick;
+		const provider = client.messageProvider;
+
+		if (provider) {
+			const stored = data.remove
+				? provider.removeReaction(network, chan, data.msgid, nick, data.reaction)
+				: provider.addReaction(network, chan, {
+						target: data.msgid,
+						reaction: data.reaction,
+						nick,
+						time: Date.now(),
+				  });
+
+			stored.catch((e: any) => log.error(`Failed to store reaction: ${String(e)}`));
+		}
+
+		chan.applyReaction(data.msgid, nick, data.reaction, Boolean(data.remove));
+
+		// Tell this user's other sessions, so a second tab or device stays in step.
+		client.emit("reaction", {
+			network: network.uuid,
+			chan: chan.id,
+			target: data.msgid,
+			nick,
+			reaction: data.reaction,
+			removed: Boolean(data.remove),
+			time: Date.now(),
+		});
 	});
 
 	socket.on("more", (data) => {
@@ -794,8 +889,94 @@ function initializeClient(
 		});
 
 		socket.on("search", (query) => {
-			const results = client.search(query);
-			socket.emit("search:results", results);
+			// The payload is whatever the socket sent, and it is dereferenced below
+			// (and spread into the failure response), so it has to be an object
+			// before anything touches it.
+			if (!_.isPlainObject(query)) {
+				return;
+			}
+
+			client
+				.search(query)
+				.then((results) => {
+					socket.emit("search:results", results);
+				})
+				.catch((e: any) => {
+					// Not the error object: a mariadb driver error stringifies to the
+					// failing statement plus its bound parameters, i.e. the search
+					// term and the user's message text.
+					log.error(`Search failed for ${client.name}: ${e.sqlMessage ?? e.message}`);
+					// partial, not empty: an empty page tells the client it has reached the
+					// end of the history and hides the pager for good. A failure is not
+					// the end of anything, and the user needs to be able to retry.
+					socket.emit("search:results", {
+						...query,
+						results: [],
+						pageSize: 0,
+						partial: true,
+					});
+				});
+		});
+
+		// "Jump to this message": fetch a search hit or mention along with the
+		// conversation surrounding it.
+		socket.on("msg:context", (data) => {
+			// Guard before touching the payload: socket.io calls listeners from
+			// process.nextTick with no try/catch and nothing here handles
+			// uncaughtException, so a null or scalar payload from any one client
+			// would throw out of the listener and take the process down for
+			// everyone.
+			if (!_.isPlainObject(data)) {
+				return;
+			}
+
+			// Coerced, not type-checked. The client builds this payload out of
+			// route query parameters, which are strings — "12345", not 12345 — so
+			// a guard demanding numbers here would drop every well-formed request
+			// on the floor and leave the browser on a spinner with nothing to say
+			// about it. getContext() does the same for the anchor fields.
+			const requestId = Number(data.requestId);
+			const target = Number(data.target);
+
+			// The only genuinely unanswerable case: without these two the client
+			// cannot match a response to its request, so there is nowhere to send
+			// an error either. Logged rather than swallowed, because a silently
+			// discarded request is indistinguishable from a broken feature.
+			if (!Number.isFinite(requestId) || !Number.isFinite(target)) {
+				log.warn(
+					`Ignoring a malformed msg:context request from ${client.name} (target=${String(
+						data.target
+					)}, requestId=${String(data.requestId)})`
+				);
+				return;
+			}
+
+			client
+				.getContext({...data, requestId, target})
+				.then((context) => {
+					socket.emit("msg:context", context);
+				})
+				.catch((e: any) => {
+					// Not the error object itself: a mariadb driver error
+					// stringifies to the failing statement plus its bound
+					// parameters, i.e. the user's own message text.
+					const reason = e.sqlMessage ?? e.message;
+					log.error(`Fetching message context failed for ${client.name}: ${reason}`);
+
+					// Every path answers, including this one. The client shows a
+					// spinner until something arrives, so staying silent here hangs
+					// it permanently — the exact "I click and nothing happens, and
+					// nothing tells me why" the user reported.
+					const failure: MessageContextResponseWithError = {
+						chan: target,
+						requestId,
+						anchorDbId: null,
+						anchorMsgid: typeof data.msgid === "string" ? data.msgid : undefined,
+						messages: [],
+						error: "The server could not read the history around that message.",
+					};
+					socket.emit("msg:context", failure);
+				});
 		});
 
 		socket.on("mute:change", ({target, setMutedTo}) => {
@@ -1034,7 +1215,9 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 		const cb_client = client; // ensure TS can see we never have a nil client
 		socket.on("disconnect", function () {
 			manager!.clients = _.without(manager!.clients, cb_client);
-			cb_client.quit();
+			cb_client.quit().catch((e: any) => {
+				log.error(`Failed to shut a public client down cleanly: ${String(e)}`);
+			});
 		});
 
 		initClient();

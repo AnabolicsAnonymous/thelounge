@@ -12,7 +12,7 @@
 		:role="parentInHistory ? 'button' : undefined"
 		:tabindex="parentInHistory ? 0 : undefined"
 		:aria-label="!parentInHistory ? 'Original message is no longer in scrollback' : undefined"
-		@click="parentInHistory ? $emit('scroll-to-parent') : undefined"
+		@click="onClick"
 		@keydown.enter.prevent="parentInHistory ? $emit('scroll-to-parent') : undefined"
 		@keydown.space.prevent="parentInHistory ? $emit('scroll-to-parent') : undefined"
 	>
@@ -38,5 +38,23 @@ export default defineComponent({
 		parentInHistory: {type: Boolean, required: true},
 	},
 	emits: ["scroll-to-parent"],
+	setup(props, {emit}) {
+		// Only swallow the click when there is something to scroll to. A disabled
+		// preview still occupies the top of .content, and in the search-results
+		// window the row wrapper listens for clicks to jump to the message — an
+		// unconditional .stop would eat that click and emit nothing.
+		const onClick = (e: MouseEvent) => {
+			if (!props.parentInHistory) {
+				return;
+			}
+
+			e.stopPropagation();
+			emit("scroll-to-parent");
+		};
+
+		return {
+			onClick,
+		};
+	},
 });
 </script>

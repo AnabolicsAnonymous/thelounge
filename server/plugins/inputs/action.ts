@@ -35,7 +35,9 @@ const input: PluginInputHandler = function (network, chan, cmd, args, extras) {
 
 			const replyTo = extras?.replyTo;
 			const replyTags =
-				replyTo && network.serverOptions.supportsReply ? {"+reply": replyTo} : undefined;
+				replyTo && network.serverOptions.replyTag
+					? {[network.serverOptions.replyTag]: replyTo}
+					: undefined;
 
 			irc.action(chan.name, text, replyTags);
 

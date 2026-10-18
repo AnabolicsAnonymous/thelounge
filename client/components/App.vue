@@ -11,6 +11,7 @@
 		<Mentions />
 		<ImageViewer ref="imageViewer" />
 		<ContextMenu ref="contextMenu" />
+		<ReactionPicker />
 		<ConfirmDialog ref="confirmDialog" />
 		<div id="upload-overlay"></div>
 	</div>
@@ -27,6 +28,7 @@ import isIgnoredKeybind from "../js/helpers/isIgnoredKeybind";
 import Sidebar from "./Sidebar.vue";
 import ImageViewer from "./ImageViewer.vue";
 import ContextMenu from "./ContextMenu.vue";
+import ReactionPicker from "./ReactionPicker.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import Mentions from "./Mentions.vue";
 import {
@@ -52,6 +54,7 @@ export default defineComponent({
 		Sidebar,
 		ImageViewer,
 		ContextMenu,
+		ReactionPicker,
 		ConfirmDialog,
 		Mentions,
 	},

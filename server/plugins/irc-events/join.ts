@@ -61,7 +61,7 @@ export default <IrcEventHandler>function (irc, network) {
 			});
 			client.save();
 
-			chan.loadMessages(client, network);
+			void chan.loadMessages(client, network);
 
 			// Request channels' modes
 			network.irc.raw("MODE", chan.name);

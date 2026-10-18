@@ -2,6 +2,7 @@ import log from "../log";
 import {Command} from "commander";
 import ClientManager from "../clientManager";
 import Utils from "./utils";
+import Config from "../config";
 import SqliteMessageStorage from "../plugins/messageStorage/sqlite";
 import {StorageCleaner} from "../storageCleaner";
 
@@ -29,15 +30,29 @@ program
 	.description("Delete messages from the DB based on the storage policy")
 	.on("--help", Utils.extraHelp)
 	.action(function (user) {
-		try {
-			runCleaning(user);
-		} catch (err: any) {
+		runCleaning(user).catch((err: any) => {
 			log.error(err.toString());
 			process.exit(1);
-		}
+		});
 	});
 
+// Both subcommands drive the sqlite store directly. Constructing one when sqlite
+// is not the configured provider does not fail — `enable()` happily creates a new
+// empty database file — it just reports success having touched nothing, which is
+// the most misleading outcome available. Refuse instead.
+function requireSqliteProvider(what: string) {
+	if (!Config.values.messageStorage.includes("sqlite")) {
+		throw new Error(
+			`${what} operates on the sqlite message store, but messageStorage is ` +
+				`configured as [${Config.values.messageStorage.join(", ")}]. ` +
+				`Nothing to do.`
+		);
+	}
+}
+
 function runMigrations(user?: string) {
+	requireSqliteProvider("storage migrate");
+
 	const manager = new ClientManager();
 	const users = manager.getUsers();
 
@@ -67,7 +82,7 @@ function migrateUser(manager: ClientManager, user: string) {
 
 	const sqlite = new SqliteMessageStorage(user);
 	sqlite.enable();
-	sqlite.close();
+	void sqlite.close();
 	log.info("user", user, "migrated successfully");
 }
 
@@ -82,7 +97,9 @@ function isUserLogEnabled(manager: ClientManager, user: string): boolean {
 	return conf.log;
 }
 
-function runCleaning(user: string) {
+async function runCleaning(user: string) {
+	requireSqliteProvider("storage clean");
+
 	const manager = new ClientManager();
 	const users = manager.getUsers();
 
@@ -95,13 +112,13 @@ function runCleaning(user: string) {
 	}
 
 	for (const name of users) {
-		cleanUser(manager, name);
+		await cleanUser(manager, name);
 		// if any migration fails we blow up,
 		// chances are the rest won't complete either
 	}
 }
 
-function cleanUser(manager: ClientManager, user: string) {
+async function cleanUser(manager: ClientManager, user: string) {
 	log.info("handling user", user);
 
 	if (!isUserLogEnabled(manager, user)) {
@@ -112,7 +129,7 @@ function cleanUser(manager: ClientManager, user: string) {
 	const sqlite = new SqliteMessageStorage(user);
 	sqlite.enable();
 	const cleaner = new StorageCleaner(sqlite);
-	const num_deleted = cleaner.runDeletesNoLimit();
+	const num_deleted = await cleaner.runDeletesNoLimit();
 	log.info(`deleted ${num_deleted} messages`);
 	log.info("running a vacuum now, this might take a while");
 
@@ -120,7 +137,7 @@ function cleanUser(manager: ClientManager, user: string) {
 		sqlite.vacuum();
 	}
 
-	sqlite.close();
+	void sqlite.close();
 	log.info(`cleaning messages for ${user} has been successful`);
 }
 

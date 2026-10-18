@@ -21,7 +21,10 @@
 				<p v-else>You have no recent mentions.</p>
 			</template>
 			<template v-for="message in resolvedMessages" v-else :key="message.msgId">
-				<div :class="['msg', message.type]">
+				<div
+					:class="['msg', message.type, {'mention-jumpable': !!message.channel}]"
+					@click="jumpToMention(message, $event)"
+				>
 					<div class="mentions-info">
 						<div>
 							<span class="from">
@@ -44,7 +47,7 @@
 								<button
 									class="msg-dismiss"
 									aria-label="Dismiss this mention"
-									@click="dismissMention(message)"
+									@click.stop="dismissMention(message)"
 								></button>
 							</span>
 						</div>
@@ -90,6 +93,10 @@
 .mentions-popup .msg {
 	margin-bottom: 15px;
 	user-select: text;
+}
+
+.mentions-popup .msg.mention-jumpable {
+	cursor: pointer;
 }
 
 .mentions-popup .msg:last-child {
@@ -153,7 +160,9 @@ import localetime from "../js/helpers/localetime";
 import dayjs from "dayjs";
 import relativeTime from "dayjs/plugin/relativeTime";
 import {computed, watch, defineComponent, ref, onMounted, onUnmounted} from "vue";
+import {useRouter} from "vue-router";
 import {useStore} from "../js/store";
+import {switchToChannel} from "../js/router";
 import type {SharedMention} from "../../shared/types/mention";
 import type {NetChan} from "../js/types";
 
@@ -172,6 +181,7 @@ export default defineComponent({
 	},
 	setup() {
 		const store = useStore();
+		const router = useRouter();
 		const isOpen = ref(false);
 		const isLoading = ref(false);
 		const resolvedMessages = computed(() => {
@@ -211,6 +221,39 @@ export default defineComponent({
 			socket.emit("mentions:dismiss_all");
 		};
 
+		const jumpToMention = (message: MentionWithContext, event: MouseEvent) => {
+			if (!message.channel) {
+				return;
+			}
+
+			// A click that ends a text selection, or that lands on a link or a nick,
+			// belongs to that element. Same rule Message.vue applies before opening
+			// its context menu.
+			const target = event.target as HTMLElement | null;
+
+			if (
+				(window.getSelection()?.toString().length ?? 0) > 0 ||
+				target?.closest("a, img, .user")
+			) {
+				return;
+			}
+
+			isOpen.value = false;
+
+			// msgId is only a per-session display id, so without an IRCv3 msgid there
+			// is nothing durable to centre a context window on.
+			if (!message.msgid) {
+				switchToChannel(message.channel.channel);
+				return;
+			}
+
+			void router.push({
+				name: "MessageContext",
+				params: {id: String(message.channel.channel.id)},
+				query: {msgid: message.msgid, from: "mentions"},
+			});
+		};
+
 		const containerClick = (event: Event) => {
 			if (event.currentTarget === event.target) {
 				isOpen.value = false;
@@ -248,6 +291,7 @@ export default defineComponent({
 			dismissMention,
 			dismissAllMentions,
 			containerClick,
+			jumpToMention,
 		};
 	},
 });

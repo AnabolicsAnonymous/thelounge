@@ -34,7 +34,7 @@ export default <IrcEventHandler>function (irc, network) {
 					shouldOpen: true,
 					index: network.addChannel(chan),
 				});
-				chan.loadMessages(client, network);
+				void chan.loadMessages(client, network);
 				client.save();
 			}
 		}

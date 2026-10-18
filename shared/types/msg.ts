@@ -32,6 +32,7 @@ export enum MessageType {
 }
 
 import {SharedUser} from "./user";
+import type {Reaction} from "./reaction";
 
 export type UserInMessage = Partial<SharedUser> & {
 	mode: string;
@@ -57,7 +58,16 @@ export type LinkPreview = {
 export type SharedMsg = {
 	from?: UserInMessage;
 	id: number;
+	// The message store's own row id. `id` is only stable for the lifetime of the
+	// server process, so it cannot be used to ask for a message again later.
+	// Search results carry this so the client can request the surrounding context,
+	// and unlike msgid it exists for every stored message including old history.
+	dbId?: number;
 	msgid?: string;
+	// Reactions carried on the message so they survive a history reload; the
+	// channel's message array is replaced wholesale when history loads, so a
+	// client-side side map would be discarded.
+	reactions?: Reaction[];
 	previews?: LinkPreview[];
 	text?: string;
 	type?: MessageType;

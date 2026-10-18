@@ -5,7 +5,7 @@ import crypto from "crypto";
 import colors from "./colors";
 
 import log from "./log";
-import Chan, {ChanConfig} from "./models/chan";
+import Chan, {ChanConfig, attachReactions} from "./models/chan";
 import Msg from "./models/msg";
 import Config from "./config";
 import {condensedTypes} from "../shared/irc";
@@ -15,12 +15,22 @@ import {SharedMention} from "../shared/types/mention";
 import inputs from "./plugins/inputs";
 import PublicClient from "./plugins/packages/publicClient";
 import SqliteMessageStorage from "./plugins/messageStorage/sqlite";
+import MariaDbMessageStorage from "./plugins/messageStorage/mariadb";
 import TextFileMessageStorage from "./plugins/messageStorage/text";
 import Network, {IgnoreListItem, NetworkConfig, NetworkWithIrcFramework} from "./models/network";
 import ClientManager from "./clientManager";
-import {MessageStorage} from "./plugins/messageStorage/types";
+import {
+	MessageAnchor,
+	MessageStorage,
+	SearchableMessageStorage,
+} from "./plugins/messageStorage/types";
 import {StorageCleaner} from "./storageCleaner";
-import {SearchQuery, SearchResponse} from "../shared/types/storage";
+import {
+	SearchQuery,
+	SearchResponse,
+	MessageContextRequest,
+	MessageContextResponse,
+} from "../shared/types/storage";
 import {SharedChan, ChanType} from "../shared/types/chan";
 import {SharedNetwork} from "../shared/types/network";
 import {ServerToClientEvents} from "../shared/types/socket-events";
@@ -64,6 +74,14 @@ type ClientPushSubscription = {
 	};
 };
 
+// Why a context window came back empty. MessageContextResponse has no field for
+// it yet (see the note on getContext), so it rides along as an extra property
+// the client reads defensively. Without it every failure — a pruned row, a
+// database that is down, a channel that has since closed — reaches the user as
+// the same blank screen, which is what "I cannot jump and nothing tells me why"
+// looks like from the browser.
+export type MessageContextResponseWithError = MessageContextResponse & {error?: string};
+
 export type UserConfig = {
 	log: boolean;
 	password: string;
@@ -104,7 +122,7 @@ class Client {
 	messageStorage!: MessageStorage[];
 	highlightRegex!: RegExp | null;
 	highlightExceptionRegex!: RegExp | null;
-	messageProvider?: SqliteMessageStorage;
+	messageProvider?: SearchableMessageStorage;
 
 	fileHash!: string;
 
@@ -133,18 +151,41 @@ class Client {
 		client.config.password = String(client.config.password);
 
 		if (!Config.values.public && client.config.log) {
-			if (Config.values.messageStorage.includes("sqlite")) {
-				client.messageProvider = new SqliteMessageStorage(client.name);
+			const wantsSqlite = Config.values.messageStorage.includes("sqlite");
+			const wantsMariaDb = Config.values.messageStorage.includes("mariadb");
 
-				if (Config.values.storagePolicy.enabled) {
-					log.info(
-						`Activating storage cleaner. Policy: ${Config.values.storagePolicy.deletionPolicy}. MaxAge: ${Config.values.storagePolicy.maxAgeDays} days`
-					);
-					const cleaner = new StorageCleaner(client.messageProvider);
-					cleaner.start();
-				}
+			// Both want to be the messageProvider, and there is only one of those.
+			// Rather than silently letting whichever is constructed last win, refuse
+			// the ambiguous configuration outright.
+			if (wantsSqlite && wantsMariaDb) {
+				throw new Error(
+					"messageStorage cannot contain both 'sqlite' and 'mariadb'; pick one message provider"
+				);
+			}
 
-				client.messageStorage.push(client.messageProvider);
+			if (wantsSqlite) {
+				// Kept concretely typed: the CLI tools reach for sqlite-only methods
+				// like vacuum(), while messageProvider is only the generic interface.
+				const sqliteProvider = new SqliteMessageStorage(client.name);
+				client.messageProvider = sqliteProvider;
+				client.messageStorage.push(sqliteProvider);
+			}
+
+			if (wantsMariaDb) {
+				const mariaProvider = new MariaDbMessageStorage(client.name);
+				client.messageProvider = mariaProvider;
+				client.messageStorage.push(mariaProvider);
+			}
+
+			// Retention applies to whichever backend is the message provider. It
+			// used to be started only for sqlite, which meant a mariadb deployment
+			// silently retained everything for ever with no warning either way.
+			if (client.messageProvider && Config.values.storagePolicy.enabled) {
+				log.info(
+					`Activating storage cleaner. Policy: ${Config.values.storagePolicy.deletionPolicy}. MaxAge: ${Config.values.storagePolicy.maxAgeDays} days`
+				);
+				const cleaner = new StorageCleaner(client.messageProvider);
+				cleaner.start();
 			}
 
 			if (Config.values.messageStorage.includes("text")) {
@@ -208,7 +249,9 @@ class Client {
 			let delay = client.manager.clients.length * 500;
 			client.networks.forEach((network) => {
 				setTimeout(() => {
-					network.channels.forEach((channel) => channel.loadMessages(client, network));
+					network.channels.forEach((channel) => {
+						void channel.loadMessages(client, network);
+					});
 
 					if (!network.userDisconnected && network.irc) {
 						network.irc.connect();
@@ -388,7 +431,9 @@ class Client {
 
 		if (!isStartup) {
 			client.save();
-			network.channels.forEach((channel) => channel.loadMessages(client, network));
+			network.channels.forEach((channel) => {
+				void channel.loadMessages(client, network);
+			});
 		}
 	}
 
@@ -673,23 +718,154 @@ class Client {
 		}
 
 		for (const messageStorage of this.messageStorage) {
-			try {
-				messageStorage.deleteChannel(target.network, target.chan);
-			} catch (e: any) {
+			messageStorage.deleteChannel(target.network, target.chan).catch((e: any) => {
 				log.error(e);
-			}
+			});
 		}
 	}
 
-	search(query: SearchQuery): SearchResponse {
+	async search(query: SearchQuery): Promise<SearchResponse> {
+		// The payload is whatever the socket sent, so it is bounded here rather
+		// than in the store: a multi-megabyte searchTerm becomes a LIKE pattern
+		// the server has to drag across every row, and a huge offset used to be
+		// pasted straight into SQL.
+		const searchTerm =
+			typeof query.searchTerm === "string" ? query.searchTerm.slice(0, 512) : "";
+		const offset =
+			Number.isFinite(query.offset) && query.offset > 0
+				? Math.min(Math.floor(query.offset), 1_000_000)
+				: 0;
+
+		// A cursor with a NaN or Infinity in it silently matches nothing (or
+		// everything, depending on the driver's coercion), so drop it rather than
+		// pass it on — the caller then gets the first page instead of a wrong one.
+		const before =
+			query.before && Number.isFinite(query.before.time) && Number.isFinite(query.before.id)
+				? {time: Math.floor(query.before.time), id: Math.floor(query.before.id)}
+				: undefined;
+
+		const sanitized: SearchQuery = {...query, searchTerm, offset, before};
+
+		// The client drops any response whose echoed query differs from the one it
+		// is waiting on, and never clears its spinner if it does. So sanitisation
+		// applies to what the store is asked for, never to what goes back out: the
+		// caller's own searchTerm, offset and cursor are echoed verbatim.
 		if (!this.messageProvider?.isEnabled) {
 			return {
-				...query,
+				...sanitized,
+				searchTerm: query.searchTerm,
+				offset: query.offset,
+				before: query.before,
 				results: [],
+				pageSize: 0,
 			};
 		}
 
-		return this.messageProvider.search(query);
+		const response = await this.messageProvider.search(sanitized);
+
+		return {
+			...response,
+			searchTerm: query.searchTerm,
+			offset: query.offset,
+			before: query.before,
+		};
+	}
+
+	// Backs "jump to this message": given a row the client already knows about
+	// (a search hit or a mention), return that message with the conversation
+	// around it, so it can be shown in context rather than in isolation.
+	//
+	// Never returns null and never throws its way out silently: every outcome,
+	// including "that channel is gone" and "storage is off", comes back as a
+	// response carrying `error`. The client shows a spinner until something
+	// arrives, so any path that answers with nothing hangs it for ever, and a
+	// blank screen with no reason on it is indistinguishable from the feature
+	// being broken.
+	async getContext(data: MessageContextRequest): Promise<MessageContextResponseWithError> {
+		const requestId = toFiniteNumber(data.requestId) ?? 0;
+		const chanId = toFiniteNumber(data.target) ?? -1;
+		const msgid =
+			typeof data.msgid === "string" && data.msgid.length > 0 ? data.msgid : undefined;
+
+		const empty = (error?: string): MessageContextResponseWithError => ({
+			chan: chanId,
+			requestId,
+			anchorDbId: null,
+			anchorMsgid: msgid,
+			messages: [],
+			error,
+		});
+
+		const target = this.find(chanId);
+
+		if (!target) {
+			return empty("That channel is no longer open, so its history cannot be shown.");
+		}
+
+		// dbId wins: it exists for every stored row, whereas msgid is NULL for
+		// anything imported or older than the column.
+		//
+		// Coerced rather than type-checked: this value starts life as a route
+		// query parameter, i.e. the string "12345". Number.isFinite("12345") is
+		// false, so demanding a number here would have discarded a perfectly good
+		// anchor and answered "no such message" to every jump made from a link.
+		const dbId = toFiniteNumber(data.dbId);
+		const anchor: MessageAnchor | null =
+			dbId !== undefined && dbId > 0 ? {id: Math.floor(dbId)} : msgid ? {msgid} : null;
+
+		if (!anchor) {
+			return empty("That message has no storage id, so there is nothing to look up.");
+		}
+
+		if (!this.messageProvider?.isEnabled) {
+			return empty("Message storage is not available on this server right now.");
+		}
+
+		// Bounded so a client cannot ask the store for an arbitrarily large window.
+		const clamp = (value: number | undefined, fallback: number, max: number) => {
+			const num = toFiniteNumber(value);
+			return num === undefined ? fallback : Math.max(0, Math.min(Math.floor(num), max));
+		};
+
+		const before = clamp(data.before, 100, 500);
+		const after = clamp(data.after, 100, 500);
+
+		const messages = await this.messageProvider.getMessagesAround(
+			target.network,
+			target.chan,
+			anchor,
+			before,
+			after,
+			() => this.idMsg++
+		);
+
+		if (messages.length === 0) {
+			return empty(
+				"That message is no longer stored, so there is nothing to show around it."
+			);
+		}
+
+		// Same treatment normal history gets, otherwise a jumped-to message
+		// renders without the reactions it has everywhere else.
+		await attachReactions(this, target.network, target.chan, messages);
+
+		// Both stores select their row id, so the window's own rows are what
+		// locate the anchor inside it. The msgid path can still miss — a row whose
+		// msgid was dropped at insert time, for instance — and when it does, the
+		// window is still worth showing, so this reports "here it is, I just
+		// cannot point at the exact line" rather than throwing the messages away.
+		const anchorDbId =
+			"id" in anchor
+				? messages.find((m) => m.dbId === anchor.id)?.dbId ?? anchor.id
+				: messages.find((m) => m.msgid === anchor.msgid)?.dbId ?? null;
+
+		return {
+			chan: target.chan.id,
+			requestId,
+			anchorDbId,
+			anchorMsgid: msgid,
+			messages,
+		};
 	}
 
 	open(socketId: string, target: number) {
@@ -791,7 +967,7 @@ class Client {
 		});
 	}
 
-	quit(signOut?: boolean) {
+	async quit(signOut?: boolean) {
 		const sockets = this.manager.sockets.sockets;
 		const room = sockets.adapter.rooms.get(this.id);
 
@@ -814,11 +990,14 @@ class Client {
 			network.destroy();
 		});
 
-		for (const messageStorage of this.messageStorage) {
-			try {
-				messageStorage.close();
-			} catch (e: any) {
-				log.error(e);
+		// Awaited so buffered writes reach disk before the process goes away.
+		const closes = await Promise.allSettled(
+			this.messageStorage.map((messageStorage) => messageStorage.close())
+		);
+
+		for (const result of closes) {
+			if (result.status === "rejected") {
+				log.error(result.reason);
 			}
 		}
 	}
@@ -908,6 +1087,25 @@ class Client {
 }
 
 export default Client;
+
+// Anything that reaches the server through a URL arrives as a string, so a
+// socket payload assembled from route query parameters carries "12345" where the
+// type says 12345. Coercing is the difference between honouring such a request
+// and dropping it without a word, which is the failure mode that looks exactly
+// like the feature not being there. Booleans, arrays and objects are rejected
+// outright: Number([]) is 0 and Number(true) is 1, and neither is a message id.
+function toFiniteNumber(value: unknown): number | undefined {
+	if (typeof value === "number") {
+		return Number.isFinite(value) ? value : undefined;
+	}
+
+	if (typeof value === "string" && value.trim().length > 0) {
+		const num = Number(value);
+		return Number.isFinite(num) ? num : undefined;
+	}
+
+	return undefined;
+}
 
 // TODO: this should exist elsewhere?
 export type IrcEventHandler = (

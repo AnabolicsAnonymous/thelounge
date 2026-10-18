@@ -35,8 +35,12 @@ function convertForHandle(type: MessageType, data: MessageEventArgs): HandleInpu
 		...data,
 		type: type,
 		msgid: data.tags?.msgid,
-		channelContext: data.tags?.["+channel-context"],
-		replyTo: data.tags?.["+reply"],
+		channelContext: data.tags?.["+channel-context"] ?? data.tags?.["+draft/channel-context"],
+		// Servers that implemented replies before the tag was ratified relay
+		// "+draft/reply" and never "+reply". Reading only the ratified name means
+		// replies from those networks arrive with no parent and render as ordinary
+		// messages.
+		replyTo: data.tags?.["+reply"] ?? data.tags?.["+draft/reply"],
 		multiline: data.multiline,
 	};
 }
@@ -130,7 +134,7 @@ export default <IrcEventHandler>function (irc, network) {
 						index: network.addChannel(chan),
 					});
 					client.save();
-					chan.loadMessages(client, network);
+					void chan.loadMessages(client, network);
 				}
 			}
 
@@ -273,6 +277,9 @@ export default <IrcEventHandler>function (irc, network) {
 				time: msg.time,
 				text: msg.text,
 				from: msg.from,
+				// The only anchor that survives this message leaving memory; may be
+				// undefined on networks that do not send the msgid tag.
+				msgid: msg.msgid,
 			});
 
 			if (client.mentions.length > 100) {

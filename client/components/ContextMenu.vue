@@ -48,6 +48,7 @@ import {
 	generateUserContextMenu,
 	generateChannelContextMenu,
 	generateInlineChannelContextMenu,
+	generateMessageContextMenu,
 	ContextMenuItem,
 } from "../js/helpers/contextMenu";
 import eventbus from "../js/eventbus";
@@ -208,6 +209,19 @@ export default defineComponent({
 			open(data.event, newItems);
 		};
 
+		const openMessageContextMenu = (data: {message: ClientMessage; event: MouseEvent}) => {
+			const {network, channel} = store.state.activeChannel;
+			const newItems = generateMessageContextMenu(data.message, channel, network);
+
+			// Nothing actionable for this message: leave the browser's own menu alone
+			// rather than opening an empty box.
+			if (newItems.length === 0) {
+				return;
+			}
+
+			open(data.event, newItems);
+		};
+
 		const openUserContextMenu = (data: {
 			user: Pick<ClientUser, "nick" | "modes">;
 			event: MouseEvent;
@@ -255,6 +269,7 @@ export default defineComponent({
 			eventbus.on("contextmenu:user", openUserContextMenu);
 			eventbus.on("contextmenu:channel", openChannelContextMenu);
 			eventbus.on("contextmenu:inline-channel", openInlineChannelContextMenu);
+			eventbus.on("contextmenu:message", openMessageContextMenu);
 		});
 
 		onUnmounted(() => {
@@ -263,6 +278,7 @@ export default defineComponent({
 			eventbus.off("contextmenu:user", openUserContextMenu);
 			eventbus.off("contextmenu:channel", openChannelContextMenu);
 			eventbus.off("contextmenu:inline-channel", openInlineChannelContextMenu);
+			eventbus.off("contextmenu:message", openMessageContextMenu);
 
 			close();
 		});

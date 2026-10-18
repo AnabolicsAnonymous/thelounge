@@ -24,5 +24,7 @@ import "./setting";
 import "./history_clear";
 import "./mentions";
 import "./search";
+import "./context";
 import "./mute_changed";
 import "./typing";
+import "./reaction";

@@ -82,7 +82,7 @@ form.message-search.opened .input-wrapper {
 
 <script lang="ts">
 import {computed, defineComponent, onMounted, PropType, ref, watch} from "vue";
-import {useRoute, useRouter} from "vue-router";
+import {isNavigationFailure, NavigationFailureType, useRoute, useRouter} from "vue-router";
 import eventbus from "../js/eventbus";
 import {ClientNetwork, ClientChan} from "../js/types";
 
@@ -153,11 +153,18 @@ export default defineComponent({
 						q: searchInput.value,
 					},
 				})
-				.catch((err) => {
-					if (err.name === "NavigationDuplicated") {
-						// Search for the same query again
+				.then((failure) => {
+					// vue-router 4 RESOLVES with a failure object rather than
+					// rejecting with a NavigationDuplicated error the way v3 did, so
+					// the old .catch never ran and re-submitting the same term did
+					// nothing at all. That matters now that a first page can come back
+					// partial, because hitting enter again is the obvious retry.
+					if (isNavigationFailure(failure, NavigationFailureType.duplicated)) {
 						eventbus.emit("re-search");
 					}
+				})
+				.catch(() => {
+					// A genuine navigation error; nothing useful to do from here.
 				});
 		};
 

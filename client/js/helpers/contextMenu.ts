@@ -1,6 +1,6 @@
 import socket from "../socket";
 import eventbus from "../eventbus";
-import type {ClientChan, ClientNetwork, ClientUser} from "../types";
+import type {ClientChan, ClientMessage, ClientNetwork, ClientUser} from "../types";
 import {switchToChannel} from "../router";
 import {TypedStore} from "../store";
 import useCloseChannel from "../hooks/use-close-channel";
@@ -463,6 +463,68 @@ export function generateUserContextMenu(
 				},
 			});
 		}
+	}
+
+	return items;
+}
+
+export function generateMessageContextMenu(
+	message: ClientMessage,
+	channel: ClientChan,
+	network: ClientNetwork
+): ContextMenuItem[] {
+	const items: ContextMenuItem[] = [];
+
+	// Replying quotes a specific message by its IRCv3 msgid, so it is only
+	// offered when the server gave the message one and advertises +reply.
+	if (message.msgid && network.serverOptions.supportsReply) {
+		items.push({
+			label: "Reply",
+			type: "item",
+			class: "reply",
+			action: () =>
+				eventbus.emit("reply:start", {
+					msgid: message.msgid,
+					nick: message.from?.nick,
+					text: message.text,
+				}),
+		});
+	}
+
+	if (message.msgid && network.serverOptions.supportsReact) {
+		items.push({
+			label: "Add reaction",
+			type: "item",
+			class: "react",
+			action: () => eventbus.emit("reaction:pick", {message, channel, network}),
+		});
+	}
+
+	if (items.length > 0) {
+		items.push({type: "divider"});
+	}
+
+	if (message.text) {
+		items.push({
+			label: "Copy text",
+			type: "item",
+			class: "copy",
+			action() {
+				void navigator.clipboard?.writeText(message.text ?? "");
+			},
+		});
+	}
+
+	if (message.from?.nick) {
+		const nick = message.from.nick;
+		items.push({
+			label: `Message ${nick}`,
+			type: "item",
+			class: "action-query",
+			action() {
+				socket.emit("input", {target: channel.id, text: `/query ${nick}`});
+			},
+		});
 	}
 
 	return items;
