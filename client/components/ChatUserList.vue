@@ -58,6 +58,7 @@
 
 <script lang="ts">
 import {filter as fuzzyFilter} from "fuzzy";
+import {fuzzyMarkers, fuzzyToHtml} from "../js/helpers/fuzzyHtml";
 import {computed, defineComponent, nextTick, PropType, ref} from "vue";
 import type {UserInMessage} from "../../shared/types/msg";
 import type {ClientChan, ClientUser} from "../js/types";
@@ -93,8 +94,7 @@ export default defineComponent({
 			}
 
 			return fuzzyFilter(userSearchInput.value, props.channel.users, {
-				pre: "<b>",
-				post: "</b>",
+				...fuzzyMarkers,
 				extract: (u) => u.nick,
 			});
 		});
@@ -113,7 +113,7 @@ export default defineComponent({
 					}
 
 					// Prepend user mode to search result
-					user.string = mode + user.string;
+					user.string = fuzzyToHtml(mode + user.string);
 
 					groups[mode].push(user);
 				}

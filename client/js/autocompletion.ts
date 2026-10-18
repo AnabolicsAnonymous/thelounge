@@ -5,6 +5,7 @@ import {Textcomplete, StrategyProps} from "@textcomplete/core";
 import {TextareaEditor} from "@textcomplete/textarea";
 
 import fuzzy from "fuzzy";
+import {fuzzyMarkers, fuzzyToHtml} from "./helpers/fuzzyHtml";
 
 import emojiMap from "./helpers/simplemap.json";
 import {store} from "./store";
@@ -270,11 +271,8 @@ function replaceNick(original: string, position = 1) {
 }
 
 function fuzzyGrep<T>(term: string, array: Array<T>) {
-	const results = fuzzy.filter(term, array, {
-		pre: "<b>",
-		post: "</b>",
-	});
-	return results.map((el) => [el.string, el.original]);
+	const results = fuzzy.filter(term, array, fuzzyMarkers);
+	return results.map((el) => [fuzzyToHtml(el.string), el.original]);
 }
 
 function rawNicks() {
