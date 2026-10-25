@@ -12,8 +12,7 @@
 	--highlight-bg-color: #4d4332;
 	--highlight-border-color: #b08c4f;
 
-	/* Reaction chips and the reply-preview hover. The light default is a black
-	   wash, which is invisible on a dark window background. */
+	/* The light default is a black wash, invisible on a dark background. */
 	--msg-surface-bg-color: rgb(255 255 255 / 8%);
 }
 

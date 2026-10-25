@@ -10,12 +10,11 @@
 			<div
 				class="chat-view"
 				data-type="message-context"
+				:data-chan-type="channel?.type"
 				aria-label="Message context"
 				role="tabpanel"
 			>
-				<!-- Rendered even when the channel cannot be resolved: without it a
-				     stale link is a blank page with no way out but the browser's own
-				     back button. -->
+				<!-- Rendered even when the channel cannot be resolved, so there is a way back. -->
 				<div class="header">
 					<SidebarToggle />
 					<span v-if="channel" class="title"
@@ -51,9 +50,7 @@
 						<div v-if="loading && !messages.length" class="context-status">
 							Loading…
 						</div>
-						<!-- The whole point of this block: every way this view can come
-						     back empty now says which one it was, with a way forward.
-						     Silence here is what "I click and nothing happens" was. -->
+						<!-- Says why the view came back empty. -->
 						<div v-else-if="error" class="context-status context-error">
 							<p>{{ error }}</p>
 							<p class="context-actions">
@@ -115,8 +112,6 @@
 	text-align: center;
 }
 
-/* The error has to read as an error at a glance, or it is just more grey text
-   in a view the user already believes is broken. */
 .chat-view[data-type="message-context"] .context-error {
 	color: #e74c3c;
 }
@@ -132,40 +127,48 @@
 	margin: 0 0 0 5px;
 	padding: 4px 6px;
 	flex-shrink: 0;
+	line-height: 1.2; /* the header's 45px line-height would stretch the button */
 }
 
-/* style.css scopes every highlight rule to data-type="channel", so both the
-   jumped-to flash and a real ping would render as nothing at all in this view.
-   Values mirror those rules exactly. */
-#chat .chat-view[data-type="message-context"] .msg.highlight {
+/* Mirrors the channel view's highlight rules (scoped to data-type="channel").
+   In a query every message is a highlight, so only the anchor is marked. */
+#chat .chat-view[data-type="message-context"]:not([data-chan-type="query"]) .msg.highlight,
+#chat .chat-view[data-type="message-context"] .msg.context-anchor {
 	background-color: var(--highlight-bg-color);
 	border-left: 5px solid var(--highlight-border-color);
 }
 
-/* The 5px border above would shift the text column, so the timestamp gives
-   back exactly that much of its 24px base padding. */
-#chat .chat-view[data-type="message-context"] .msg.highlight .time {
+/* Offsets the 5px border so the text column does not shift. */
+#chat .chat-view[data-type="message-context"]:not([data-chan-type="query"]) .msg.highlight .time,
+#chat .chat-view[data-type="message-context"] .msg.context-anchor .time {
 	padding-left: 19px;
 	color: #696969;
 }
 
-#chat .chat-view[data-type="message-context"] .msg.highlight .content {
+#chat .chat-view[data-type="message-context"]:not([data-chan-type="query"]) .msg.highlight .content,
+#chat .chat-view[data-type="message-context"] .msg.context-anchor .content {
 	border-left: 1px solid var(--highlight-bg-color);
 }
 
-/* The three rules above are more specific than the mobile reset in style.css,
-   so they survive into the narrow layout unless spelled out again here. This
-   mirrors exactly what that file already does for the channel view. */
 @media (max-width: 479px) {
-	#chat .chat-view[data-type="message-context"] .msg.highlight {
+	#chat .chat-view[data-type="message-context"]:not([data-chan-type="query"]) .msg.highlight,
+	#chat .chat-view[data-type="message-context"] .msg.context-anchor {
 		padding-left: 5px;
 	}
 
-	#chat .chat-view[data-type="message-context"] .msg.highlight .time {
+	#chat
+		.chat-view[data-type="message-context"]:not([data-chan-type="query"])
+		.msg.highlight
+		.time,
+	#chat .chat-view[data-type="message-context"] .msg.context-anchor .time {
 		padding-left: 0;
 	}
 
-	#chat .chat-view[data-type="message-context"] .msg.highlight .content {
+	#chat
+		.chat-view[data-type="message-context"]:not([data-chan-type="query"])
+		.msg.highlight
+		.content,
+	#chat .chat-view[data-type="message-context"] .msg.context-anchor .content {
 		border-left: 0;
 	}
 }
@@ -191,8 +194,7 @@ import {
 	requestMessageContext,
 } from "../../js/socket-events/context";
 
-// Monotonic across mounts, because a response from a previous visit must not be
-// mistaken for the current one.
+// Monotonic across mounts so a stale response is never taken for the current one.
 let nextRequestId = 1;
 
 export default defineComponent({
@@ -220,9 +222,7 @@ export default defineComponent({
 		const messages = computed(() => context.value?.messages || []);
 		const loading = computed(() => !!context.value?.loading);
 
-		// Whatever went wrong last, in words. Owned by the socket-event module
-		// because that is where the request is armed and where a timeout can fire
-		// with no response to hang the reason off.
+		// Owned by the socket-event module, which also raises timeouts.
 		const error = computed(() => messageContextError.value);
 
 		const chan = computed(() => {
@@ -258,8 +258,7 @@ export default defineComponent({
 				}
 			}
 
-			// No row ids to match on. The window is centred on the anchor, so the
-			// middle of it is the closest we can get.
+			// No row ids to match on; the window is centred on the anchor.
 			return ctx.messages[Math.floor(ctx.messages.length / 2)];
 		});
 
@@ -267,8 +266,7 @@ export default defineComponent({
 			anchorMessage.value ? localetime(anchorMessage.value.time) : ""
 		);
 
-		// Paging needs a storage id to resume from, so a message without one is a
-		// dead end no matter what the store said about there being more.
+		// Paging resumes from a storage id.
 		const canLoadOlder = computed(
 			() =>
 				!!context.value && !context.value.atOldest && messages.value[0]?.dbId !== undefined
@@ -286,9 +284,7 @@ export default defineComponent({
 				return;
 			}
 
-			// router.ts drops activeChannel for anything that is not RoutedChat, and
-			// without putting it back the sidebar loses its selection while this view
-			// is open.
+			// router.ts clears activeChannel for non-RoutedChat routes; restore it for the sidebar.
 			store.commit("activeChannel", chan.value);
 		};
 
@@ -316,13 +312,9 @@ export default defineComponent({
 				return;
 			}
 
-			const wasHighlighted = target.classList.contains("highlight");
-
-			// No smooth scrolling here: this runs as the view appears, and the
-			// position has to be final before the user sees it rather than animating
-			// from wherever the fresh container happened to start.
+			// Not smooth: the position must be final before the view is seen.
 			target.scrollIntoView({block: "center"});
-			target.classList.add("highlight");
+			target.classList.add("context-anchor");
 
 			if (highlightTimer !== null) {
 				clearTimeout(highlightTimer);
@@ -330,11 +322,7 @@ export default defineComponent({
 
 			highlightTimer = setTimeout(() => {
 				highlightTimer = null;
-
-				// Don't reset a highlight the message already had (a ping match)
-				if (!wasHighlighted) {
-					target.classList.remove("highlight");
-				}
+				target.classList.remove("context-anchor");
 			}, 2000);
 		};
 
@@ -342,15 +330,12 @@ export default defineComponent({
 			clearMessageContextError();
 
 			if (!chan.value) {
-				// The route points at a channel this client does not have. The
-				// template says so; committing nothing here would leave whatever the
-				// previous visit loaded on screen underneath that message.
+				// Unknown channel: clear the previous visit's window; the template explains.
 				store.commit("clearMessageContext");
 				return;
 			}
 
-			// Route query parameters are strings, so this is "12345" and has to be
-			// converted before it goes anywhere near a comparison with a row id.
+			// Route query parameters are strings.
 			const rawDbId = route.query.dbId ? Number(route.query.dbId) : NaN;
 			const dbId = Number.isFinite(rawDbId) ? rawDbId : undefined;
 			const msgid = route.query.msgid ? String(route.query.msgid) : undefined;
@@ -360,9 +345,7 @@ export default defineComponent({
 			restoreScrollAfterLoad.value = false;
 
 			if (dbId === undefined && !msgid) {
-				// Nothing to look up, so there is nothing to wait for either. Said
-				// out loud rather than shown as an empty window, because a link that
-				// lost its query string looks identical to a message that is gone.
+				// Nothing to look up; report it rather than show an empty window.
 				store.commit("messageContext", {
 					chanId,
 					requestId: 0,
@@ -462,8 +445,7 @@ export default defineComponent({
 			}
 		};
 
-		// A failed jump is usually a transient one — a reconnect, a database that
-		// was busy — so the user gets to ask again without retracing their search.
+		// Failures are usually transient, so allow a retry.
 		const retry = () => {
 			load();
 		};
@@ -490,20 +472,13 @@ export default defineComponent({
 					return;
 				}
 
-				// Prepending pushes everything down; keep the message the user was
-				// looking at where it was.
+				// Keep the message the user was reading in place after the prepend.
 				el.scrollTop = oldScrollTop.value + el.scrollHeight - oldChatHeight.value;
 			}
 		});
 
-		// Vue Router reuses this component instance when only the query changes, so
-		// a jump made from inside this view never re-runs onMounted and the view
-		// would sit there showing the previous window.
-		//
-		// One watcher over all three, not one per source: jumping to a mention in
-		// another channel changes the channel and the anchor together, and two
-		// watchers would both fire in the same flush and buy two server windows
-		// for one navigation, the first of which is then thrown away.
+		// The component is reused when only the query changes, so onMounted does not
+		// re-run. One watcher over all sources, so one navigation fetches one window.
 		watch(
 			() => [route.params.id, route.query.dbId, route.query.msgid] as const,
 			() => {
@@ -526,8 +501,7 @@ export default defineComponent({
 				clearTimeout(highlightTimer);
 			}
 
-			// Also disarms the pending timeout, so leaving the view cannot leave a
-			// timer behind that fires an error into the next visit.
+			// Also disarms the pending timeout.
 			clearMessageContextError();
 			store.commit("clearMessageContext");
 		});

@@ -9,3 +9,4 @@ coverage/
 dist/
 test/public/
 client/public/fonts/*.woff*
+.env

@@ -16,17 +16,14 @@
 	</div>
 </template>
 
-<!-- Styling lives in client/css/style.css under `#chat .msg`, so it is
-     discoverable next to the message layout it depends on and outranks any
-     themed `#chat …` rule. -->
+<!-- Styled in client/css/style.css under `#chat .msg`. -->
 
 <script lang="ts">
 import {computed, defineComponent, PropType} from "vue";
 import type {ClientChan, ClientMessage, ClientNetwork} from "../js/types";
 import {sendReaction} from "../js/helpers/reactions";
 
-// `seen` holds the folded nicks already counted for this emoji; it is build state
-// rather than something the template reads.
+// `seen` holds the folded nicks already counted for this emoji.
 type Group = {reaction: string; nicks: string[]; seen: Set<string>; mine: boolean};
 
 export default defineComponent({
@@ -37,14 +34,10 @@ export default defineComponent({
 		network: {type: Object as PropType<ClientNetwork>, required: true},
 	},
 	setup(props) {
-		// Grouped by reaction, in the order each one was first used, matching how
-		// other clients present them.
+		// Grouped by reaction, in order of first use.
 		const grouped = computed<Group[]>(() => {
 			const groups = new Map<string, Group>();
-			// Our own nick as the stores key it: both message stores treat a
-			// reaction's nick case-insensitively, so the spelling that comes back
-			// from history is whichever one arrived first and need not match the
-			// case we are currently connected under.
+			// Reaction nicks are case-insensitive, so compare folded.
 			const ownNick = props.network.nick.toLowerCase();
 
 			for (const reaction of [...(props.message.reactions ?? [])].sort(
@@ -59,10 +52,7 @@ export default defineComponent({
 
 				const folded = reaction.nick.toLowerCase();
 
-				// A reaction is keyed on (nick, reaction) everywhere it is stored, so
-				// one nick can only count once per emoji. History merged from several
-				// sources can still hand us the same pair twice, and counting it twice
-				// is visible as a chip that claims two people reacted when one did.
+				// Merged history can repeat a (nick, reaction) pair; count it once.
 				if (group.seen.has(folded)) {
 					continue;
 				}

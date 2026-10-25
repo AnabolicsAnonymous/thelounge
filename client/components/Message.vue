@@ -42,8 +42,7 @@
 		<template v-else-if="isAction()">
 			<span class="from"><span class="only-copy" aria-hidden="true">***&nbsp;</span></span>
 			<component :is="messageComponent" :network="network" :message="message" />
-			<!-- This branch's .content comes from the child component, so there is
-			     nothing to nest into; CSS wraps this sibling onto its own row. -->
+			<!-- Sibling of the child's .content; CSS wraps it onto its own row. -->
 			<MessageReactions
 				v-if="channel && message.reactions?.length"
 				:message="message"
@@ -276,8 +275,7 @@ export default defineComponent({
 		};
 
 		const onContextMenu = (event: MouseEvent) => {
-			// Let the browser's own menu win where it is more useful: selected text,
-			// links and images. Also leave nicks alone, they have their own menu.
+			// Selections, links, images and nicks keep their own menus.
 			const target = event.target as HTMLElement | null;
 
 			if (
@@ -287,8 +285,7 @@ export default defineComponent({
 				return;
 			}
 
-			// generateMessageContextMenu decides whether there is anything to show;
-			// preventDefault happens inside ContextMenu.open only if there is.
+			// preventDefault happens in ContextMenu.open, only if there are items.
 			eventbus.emit("contextmenu:message", {message: props.message, event});
 		};
 

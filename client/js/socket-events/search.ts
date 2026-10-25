@@ -19,8 +19,7 @@ socket.on("search:results", (response) => {
 		pendingQuery.networkUuid !== response.networkUuid ||
 		pendingQuery.offset !== response.offset ||
 		pendingQuery.searchTerm !== response.searchTerm ||
-		// The offset is only a display-id seed now, so two pages can legitimately
-		// carry the same one. The cursor is what actually distinguishes them.
+		// The offset only seeds display ids; the cursor distinguishes pages.
 		!sameCursor(pendingQuery.before, response.before)
 	) {
 		// This is a response from a search that we are not interested in.
@@ -30,8 +29,7 @@ socket.on("search:results", (response) => {
 	}
 
 	store.commit("messageSearchPendingQuery", null);
-	// The store tells us how many rows it found; an empty page means we reached
-	// the end, which the accumulated result count cannot express.
+	// An empty page means the end; the accumulated count cannot show that.
 	store.commit("messageSearchPageSize", response.pageSize ?? response.results.length);
 	store.commit("messageSearchPartial", !!response.partial);
 	store.commit("messageSearchLastQuery", {
@@ -50,11 +48,7 @@ socket.on("search:results", (response) => {
 	store.commit("messageSearchResults", {results: response.results});
 });
 
-// A search that was in flight when the socket dropped has no response coming:
-// the server answers on the socket that asked, and reconnecting gives us a new
-// one. Left set, the pending query keeps the pager disabled and blocks the
-// scroll-triggered auto-load for the rest of the session, which looks exactly
-// like search having run out of results.
+// A search in flight when the socket drops is never answered; clear it so paging works.
 function abandonPendingSearch() {
 	if (store.state.messageSearchPendingQuery) {
 		store.commit("messageSearchPendingQuery", null);

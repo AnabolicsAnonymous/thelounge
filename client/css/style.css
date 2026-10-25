@@ -52,15 +52,10 @@
 	/* Color of the progress bar that appears as a file is being uploaded to the server. Defaults to button color */
 	--upload-progressbar-color: var(--button-color);
 
-	/* Subtle surface painted directly on top of a message row: reaction chips
-	   and the reply-preview hover. A dark theme only has to override this one
-	   value; a hard-coded rgb(0 0 0 / …) would be invisible on dark. */
+	/* Surface for reaction chips and the reply-preview hover; dark themes override it. */
 	--msg-surface-bg-color: rgb(0 0 0 / 4%);
 
-	/* Height of the reply preview row inside .content. The timestamp/nick
-	   offset and the hover toolbar offset are both derived from it, so they
-	   cannot drift apart. Fixed rather than intrinsic so the derivation is
-	   exact — the row clips instead of pushing the message text around. */
+	/* Fixed height of the reply preview row; the .time/.from and toolbar offsets derive from it. */
 	--reply-context-height: 20px;
 }
 
@@ -1259,6 +1254,9 @@ textarea.input {
 	flex-grow: 1;
 	flex-direction: column;
 	scrollbar-width: thin;
+
+	/* Reserving the gutter keeps a new message from toggling the scrollbar and forcing a relayout. */
+	scrollbar-gutter: stable;
 	overscroll-behavior: contain;
 	-webkit-overflow-scrolling: touch;
 	outline: none;
@@ -1667,17 +1665,13 @@ textarea.input {
 	border-left: 1px solid var(--highlight-bg-color);
 }
 
-/* The reaction row is a flex item of .msg, so like .time it measures from the
-   edge inside the 5px highlight border and has to give the same 5px back to
-   stay in the timestamp column. */
+/* Like .time, gives back the 5px highlight border to stay in the timestamp column. */
 #chat .chat-view[data-type="channel"] .msg.highlight > .msg-reactions {
 	padding-left: 19px;
 }
 
-/* Reply context — compact preview above message text, inside .content.
-   The horizontal padding is kept symmetric so the hover pill is not lopsided,
-   and pulled back out with a negative margin so the preview text starts on the
-   same column as the message text underneath it. */
+/* Reply context: compact preview above message text, inside .content.
+   Symmetric padding with a negative margin aligns the text with the message below. */
 #chat .msg .reply-context {
 	display: flex;
 	align-items: center;
@@ -1698,11 +1692,7 @@ textarea.input {
 	max-width: 100%;
 }
 
-/* The reply preview is the first row inside .content, so .time and .from have
-   to drop by exactly that row to sit level with the message text. Bottom-
-   aligning the whole flex row instead is only correct for a single unwrapped
-   line: with wrapped text or a link preview the timestamp ends up level with
-   the bottom of the preview. */
+/* .time and .from drop by the preview row to sit level with the message text. */
 #chat .msg:has(.reply-context) .time,
 #chat .msg:has(.reply-context) .from {
 	padding-top: calc(3px + var(--reply-context-height));
@@ -1735,15 +1725,8 @@ textarea.input {
 	overflow: visible;
 }
 
-/* text-overflow only applies to block containers, so it is inert on the flex
-   parent — the ellipsis has to live on the spans that hold the actual text.
-   The floor is in absolute units on purpose: a percentage max-width resolves
-   against .reply-context, which is width: fit-content, so while the pill's
-   max-content contribution is computed the percentage counts as none and the
-   nick is measured at full width — the pill gets sized for a nick that is then
-   clamped, leaving dead space the hover background paints. Shrinking from a
-   ch-based floor keeps a normal nick intact against a long quote without ever
-   feeding an indefinite width back into the pill's own sizing. */
+/* text-overflow does not apply to the flex parent, so the ellipsis lives on the text spans.
+   The nick floor uses ch, not %: a percentage would resolve against the fit-content pill. */
 #chat .msg .reply-context-nick {
 	font-weight: 700;
 	flex-shrink: 1;
@@ -1817,42 +1800,30 @@ textarea.input {
 	content: "\f3e5"; /* fa-reply */
 }
 
-/* The reply preview adds a row at the TOP of .content, so the toolbar has to
-   move down by that row to keep the same relationship to the message text.
-   Derived from the same custom property as the .time/.from offset above.
-   Anchoring to bottom: 0 instead would drift with wrapped text and previews. */
+/* The toolbar moves down by the preview row, using the same custom property as .time/.from. */
 #chat .msg:has(.reply-context) .msg-actions {
 	top: calc(var(--reply-context-height) - 8px);
 }
 
-/* Reactions — their own row directly under the message text. They live inside
-   .content in every branch that renders one inline, so they inherit the text
-   column and the 24px right gutter the hover toolbar sits in; as a sibling of
-   .content they used to render as a fourth flex item on the message's first
-   line, pinned to the far right and underneath that toolbar. */
+/* Reactions: their own row under the message text, inside .content so they
+   inherit the text column and right gutter. */
 #chat .msg .msg-reactions {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 4px;
 	margin-top: 2px;
 
-	/* .content is colour-forced per message type (action, notice, …) and the
-	   chips inherit, so pin them or they get silently recoloured. */
+	/* .content is coloured per message type; pin the chips so they are not recoloured. */
 	color: var(--body-color);
 }
 
-/* Action-type messages build their .content from a child component, so there
-   is nothing to nest into and the reactions stay a sibling. Wrap the flex row
-   rather than indenting the chips: the text column offset depends on the
-   "show seconds" / "12-hour clock" settings and on the highlight border. */
+/* Action messages build .content in a child component, so the reactions stay a
+   sibling; wrap the row because the text column offset depends on time settings. */
 #chat .msg:has(> .msg-reactions) {
 	flex-wrap: wrap;
 }
 
-/* Wrapping is decided from each item's hypothetical size before shrinking, so
-   with flex-basis: auto a long .content would be pushed onto a line of its own
-   the moment the row is allowed to wrap. Zero basis keeps it on the first line
-   and it still fills the remaining space via flex-grow, exactly as before. */
+/* Zero flex-basis keeps a long .content on the first line once the row can wrap. */
 #chat .msg:has(> .msg-reactions) .content {
 	flex-basis: 0;
 }
@@ -1881,7 +1852,7 @@ textarea.input {
 	opacity: 1;
 }
 
-/* Own reactions read as "pressed" so clicking again to remove is discoverable. */
+/* Own reactions read as "pressed". */
 #chat .msg .reaction.mine {
 	opacity: 1;
 	border-color: currentcolor;
@@ -3051,30 +3022,35 @@ part/quit messages where we don't load previews (adds a blank line otherwise) */
 		white-space: pre;
 	}
 
-	/* .msg is display: block here, so there is no text column to line up with
-	   and the desktop reply-context offsets are actively wrong. These have to
-	   be spelled out: the padding reset above is (1,1,0) and every :has()
-	   qualified rule outranks it. */
+	/* .msg is display: block here, so the desktop offsets do not apply; the :has()
+	   rules outrank the padding reset above, so reset them explicitly. */
 	#chat .msg:has(.reply-context) .time,
 	#chat .msg:has(.reply-context) .from {
 		padding-top: 0;
 	}
 
 	#chat .msg:has(.reply-context) .msg-actions {
-		top: -8px; /* a positive offset parks the toolbar mid-message here */
+		top: -8px;
+	}
+
+	/* Lifted onto its own row so it does not split the nick from the text. */
+	#chat .msg:has(.reply-context) {
+		padding-top: calc(2px + var(--reply-context-height));
 	}
 
 	#chat .msg .reply-context {
-		margin-left: 0; /* .content has no padding to pull back out of */
+		position: absolute;
+		top: 2px;
+		left: 4px; /* the pill's 6px padding puts the icon on the 10px text edge */
+		max-width: calc(100% - 14px);
+		margin-left: 0;
 	}
 
 	#chat .msg > .msg-reactions {
 		padding-left: 0;
 	}
 
-	/* Same story as .time below: the desktop highlight compensation is more
-	   specific than the reset above, so it survives into mobile unless it is
-	   spelled out here too. */
+	/* Like .time below: the desktop highlight compensation outranks the reset above. */
 	#chat .chat-view[data-type="channel"] .msg.highlight > .msg-reactions {
 		padding-left: 0;
 	}
@@ -3251,8 +3227,7 @@ part/quit messages where we don't load previews (adds a blank line otherwise) */
 	align-items: center;
 }
 
-/* Sits alongside results rather than instead of them, so unlike .search-status
-   it must not claim the full height of the scroll container. */
+/* Sits alongside results, so unlike .search-status it must not fill the container. */
 .chat-view[data-type="search-results"] .search-notice {
 	flex: none;
 	padding: 5px 10px 10px;
@@ -3260,14 +3235,8 @@ part/quit messages where we don't load previews (adds a blank line otherwise) */
 	color: var(--body-color-muted);
 }
 
-/* The results list is scrolled to the newest hit, and the pager lives at the
-   opposite end of it. Left in the flow it is a hundred results above the
-   viewport, which is why it read as missing entirely; sticky keeps it on screen
-   for as long as there is anything left to fetch.
-
-   #chat is in the selector to match the specificity of `#chat .show-more`,
-   which zeroes padding-bottom. An ID beats any number of classes, so without it
-   the pinned bar sits flush against the first result. */
+/* Sticky, because the list is scrolled to the newest hit, far from the pager.
+   #chat matches the specificity of `#chat .show-more`, which zeroes padding-bottom. */
 #chat .chat-view[data-type="search-results"] .show-more {
 	position: sticky;
 	top: 0;
@@ -3276,10 +3245,8 @@ part/quit messages where we don't load previews (adds a blank line otherwise) */
 	background: var(--window-bg-color);
 }
 
-/* Trigger for the automatic load. Zero-ish height and first in the flow, so it
-   is in view only once the user has scrolled back to the oldest result — which
-   the sticky button above can never be. flex: none because .chat is a flex
-   column and would otherwise shrink it away when the results overflow. */
+/* Trigger for the automatic load: in view only at the oldest result.
+   flex: none so the flex column does not shrink it away. */
 .chat-view[data-type="search-results"] .search-sentinel {
 	flex: none;
 	height: 1px;
