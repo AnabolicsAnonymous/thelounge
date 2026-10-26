@@ -475,8 +475,7 @@ export function generateMessageContextMenu(
 ): ContextMenuItem[] {
 	const items: ContextMenuItem[] = [];
 
-	// Replying quotes a specific message by its IRCv3 msgid, so it is only
-	// offered when the server gave the message one and advertises +reply.
+	// Replies reference a msgid and need server +reply support.
 	if (message.msgid && network.serverOptions.supportsReply) {
 		items.push({
 			label: "Reply",

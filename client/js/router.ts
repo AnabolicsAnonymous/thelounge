@@ -26,14 +26,9 @@ const router = createRouter({
 			name: "SignIn",
 			path: "/sign-in",
 			component: SignIn,
-			beforeEnter(to, from, next) {
+			beforeEnter() {
 				// Prevent navigating to sign-in when already signed in
-				if (store.state.appLoaded) {
-					next(false);
-					return;
-				}
-
-				next();
+				return !store.state.appLoaded;
 			},
 		},
 		{
@@ -60,13 +55,10 @@ const router = createRouter({
 					name: "General",
 					path: "general",
 					component: GeneralSettings,
-					beforeEnter(to, from, next) {
+					beforeEnter() {
 						if (!shouldShowGeneralSettings()) {
-							next({name: "Appearance"});
-							return;
+							return {name: "Appearance"};
 						}
-
-						next();
 					},
 				},
 				{
@@ -115,19 +107,20 @@ const router = createRouter({
 	],
 });
 
-router.beforeEach((to, from, next) => {
+router.beforeEach((to) => {
 	// If user is not yet signed in, wait for appLoaded state to change
 	// unless they are trying to open SignIn (which can be triggered in auth.js)
 	if (!store.state.appLoaded && to.name !== "SignIn") {
-		store.watch(
-			(state) => state.appLoaded,
-			() => next()
-		);
-
-		return;
+		return new Promise<void>((resolve) => {
+			const unwatch = store.watch(
+				(state) => state.appLoaded,
+				() => {
+					unwatch();
+					resolve();
+				}
+			);
+		});
 	}
-
-	next();
 });
 
 router.beforeEach((to, from) => {
@@ -149,20 +142,6 @@ router.beforeEach((to, from) => {
 	return true;
 });
 
-// A guard that returns false, or a route name that does not exist, aborts the
-// navigation without throwing: the click simply does nothing and the user has no
-// way to tell a dead link from a broken feature. This puts a reason in the
-// console so the next report comes with evidence attached.
-router.afterEach((to, from, failure) => {
-	if (failure) {
-		// eslint-disable-next-line no-console
-		console.error(
-			`Navigation to ${String(to.name ?? to.fullPath)} was aborted:`,
-			failure.message ?? failure
-		);
-	}
-});
-
 router.onError((error) => {
 	// eslint-disable-next-line no-console
 	console.error("Router error:", error);
@@ -178,10 +157,7 @@ router.afterEach((to) => {
 	if (store.state.activeChannel) {
 		const channel = store.state.activeChannel.channel;
 
-		// The search and context views belong to the channel they were opened
-		// from; the user has not left it. Trimming its scrollback here would make
-		// every jump (and every trip back from one) re-fetch history the client
-		// already had, which is exactly the slowness this is meant to remove.
+		// Search and context views belong to their channel; do not trim its scrollback.
 		const staysInChannel = Number(to.params.id) === channel.id;
 
 		if (to.name !== "RoutedChat") {

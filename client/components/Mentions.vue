@@ -226,9 +226,7 @@ export default defineComponent({
 				return;
 			}
 
-			// A click that ends a text selection, or that lands on a link or a nick,
-			// belongs to that element. Same rule Message.vue applies before opening
-			// its context menu.
+			// Selections, links and nicks handle their own clicks.
 			const target = event.target as HTMLElement | null;
 
 			if (
@@ -240,8 +238,7 @@ export default defineComponent({
 
 			isOpen.value = false;
 
-			// msgId is only a per-session display id, so without an IRCv3 msgid there
-			// is nothing durable to centre a context window on.
+			// Without an IRCv3 msgid there is nothing durable to centre a context window on.
 			if (!message.msgid) {
 				switchToChannel(message.channel.channel);
 				return;

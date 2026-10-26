@@ -6,7 +6,7 @@
 		:style="style"
 		tabindex="-1"
 		@click.stop
-		@keydown.esc="close"
+		@keydown.esc="closeToInput"
 	>
 		<input
 			ref="search"
@@ -54,7 +54,7 @@
 	padding: 4px 6px;
 	border: 1px solid var(--body-color-muted);
 	border-radius: 4px;
-	background: var(--body-bg-color);
+	background: var(--window-bg-color);
 	color: var(--body-color);
 	font-size: 0.85em;
 }
@@ -97,8 +97,7 @@ import {sendReaction} from "../js/helpers/reactions";
 import emojiMap from "../js/helpers/simplemap.json";
 import type {ClientChan, ClientMessage, ClientNetwork} from "../js/types";
 
-// Shown before the user types anything. The full set is searchable below, but a
-// reaction is a quick gesture and these are what people reach for.
+// Shown before the user types anything.
 const COMMON = [
 	"👍",
 	"👎",
@@ -150,8 +149,7 @@ export default defineComponent({
 			network: ClientNetwork;
 		} | null = null;
 
-		// simplemap.json is the same emoji data the message autocomplete uses,
-		// keyed by :name:. Reusing it avoids shipping a second copy.
+		// Same emoji data as autocomplete, keyed by :name:.
 		const all: Entry[] = Object.entries(emojiMap as Record<string, string>).map(
 			([name, emoji]) => ({emoji, name})
 		);
@@ -173,6 +171,14 @@ export default defineComponent({
 			document.removeEventListener("click", close);
 		};
 
+		// Otherwise focus is left on <body>.
+		const closeToInput = () => {
+			if (isOpen.value) {
+				close();
+				document.getElementById("input")?.focus();
+			}
+		};
+
 		const open = (data: {
 			message: ClientMessage;
 			channel: ClientChan;
@@ -182,10 +188,7 @@ export default defineComponent({
 			isOpen.value = true;
 			query.value = "";
 
-			// The click that chose "Add reaction" in the context menu is still
-			// propagating. Registering the dismiss handler now would catch that same
-			// click and shut the picker before it is ever painted, which looks
-			// exactly like the menu closing and nothing happening.
+			// Defer so the click that opened the picker does not dismiss it.
 			setTimeout(() => document.addEventListener("click", close), 0);
 
 			void nextTick(() => {
@@ -218,11 +221,10 @@ export default defineComponent({
 				sendReaction(target.network, target.channel, target.message, emoji, false);
 			}
 
-			close();
+			closeToInput();
 		};
 
-		// The spec puts no restriction on a reaction's value, so a typed word is
-		// as valid as an emoji.
+		// The spec allows any reaction value, not only emoji.
 		const submitTyped = () => {
 			const typed = query.value.trim();
 
@@ -242,7 +244,7 @@ export default defineComponent({
 			document.removeEventListener("click", close);
 		});
 
-		return {isOpen, picker, search, style, query, visible, pick, submitTyped, close};
+		return {isOpen, picker, search, style, query, visible, pick, submitTyped, closeToInput};
 	},
 });
 </script>

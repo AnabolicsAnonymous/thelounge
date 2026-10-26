@@ -40,9 +40,7 @@ export type ClientSession = {
 	token: string;
 };
 
-// Which edge of the loaded window the outstanding context request extends. An
-// initial window, a "show older" and a "show newer" all come back as the same
-// shape, so the direction has to be remembered from when the request went out.
+// Which edge of the loaded window the outstanding context request extends.
 export type MessageContextDirection = "initial" | "older" | "newer";
 
 export type MessageContextState = {
@@ -96,21 +94,13 @@ export type State = {
 		results: ClientMessage[];
 	} | null;
 	messageSearchPendingQuery: SearchQuery | null;
-	// The query the results currently in the store belong to, with the offset of
-	// the last page fetched. Re-entering the search view with the same query
-	// reuses the results instead of paying for the search again, which on a
-	// multi-million row store is seconds, not milliseconds.
+	// The query the held results belong to, so re-entering the view can reuse them.
 	messageSearchLastQuery: SearchQuery | null;
-	// Rows the store returned for the most recent page. "More available" cannot
-	// be derived from the accumulated result count: a zero-row page still
-	// replaces messageSearchResults with a new object, so a length-based check
-	// re-runs against an unchanged length and stays true for ever.
+	// Rows in the most recent page; "more available" cannot be derived from the total.
 	messageSearchPageSize: number | null;
-	// The store gave up on the last page (statement timeout), so the results are
-	// an incomplete answer rather than the whole one.
+	// The last page timed out, so the results are incomplete.
 	messageSearchPartial: boolean;
-	// Display id of the result the user jumped from, so returning to the search
-	// view can put them back where they were rather than at the bottom.
+	// Display id of the result the user jumped from.
 	messageSearchJumpedTo: number | null;
 	messageContext: MessageContextState;
 	searchEnabled: boolean;
@@ -282,8 +272,7 @@ type Mutations = {
 	appendMessageContext(state: State, value: {messages: ClientMessage[]; atEnd: boolean}): void;
 };
 
-// Messages already loaded win: the overlapping row is the same message, and
-// replacing it would hand Vue a new display id for a node it is already showing.
+// Already-loaded messages win so Vue keeps their display ids.
 function withoutKnownMessages(known: ClientMessage[], incoming: ClientMessage[]) {
 	const seen = new Set(known.map((msg) => msg.dbId).filter((dbId) => dbId !== undefined));
 

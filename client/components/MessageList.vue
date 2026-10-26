@@ -18,7 +18,8 @@
 			aria-relevant="additions"
 			@copy="onCopy"
 		>
-			<template v-for="(message, id) in condensedMessages">
+			<!-- Keyed so prepending history moves rows instead of re-creating them. -->
+			<template v-for="(message, id) in condensedMessages" :key="message.id">
 				<DateMarker
 					v-if="shouldDisplayDateMarker(message, id)"
 					:key="message.id + '-date'"

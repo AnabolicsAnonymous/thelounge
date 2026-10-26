@@ -4,25 +4,14 @@ import socket from "../socket";
 import {store} from "../store";
 import type {MessageContextRequest, MessageContextResponse} from "../../../shared/types/storage";
 
-// How many messages we ask for on each side of the anchor. Also the yardstick
-// for "the store ran out": a side that comes back short has no more history.
+// Messages requested on each side of the anchor; a shorter side has no more history.
 export const CONTEXT_PAGE_SIZE = 100;
 
-// How long to wait before calling a context request lost. The store's own
-// statement timeout is 10s and the connection pool can queue behind other work,
-// so this has to be comfortably longer than a slow-but-working request; it only
-// exists to make sure the view stops claiming to be loading something that is
-// never going to arrive.
+// Must stay comfortably above the store's 10s statement timeout.
 const CONTEXT_TIMEOUT_MS = 30000;
 
-// Why the last context request produced no messages, in words the user can act
-// on. A null error is not the same as no error: it means "nothing has gone
-// wrong", whereas the store having no `error` field at all is why this lives
-// here rather than in messageContext.
-//
-// Kept outside the store deliberately — this is transport state, owned by the
-// same module that owns the request/response correlation, and it has to be
-// cleared by whoever arms the timeout.
+// Why the last context request produced no messages, in words the user can act on.
+// Transport state, kept here with the request/response correlation.
 export const messageContextError = ref<string | null>(null);
 
 let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
@@ -34,9 +23,7 @@ function clearTimeoutHandle() {
 	}
 }
 
-// Stop waiting and say why. The context is left non-loading with no messages so
-// the view drops its spinner; the reason is what turns a blank screen into an
-// explanation.
+// Stop waiting and say why.
 function fail(reason: string) {
 	clearTimeoutHandle();
 	messageContextError.value = reason;
@@ -53,17 +40,13 @@ function fail(reason: string) {
 	});
 }
 
-// The single way to ask for a window. Emitting from the component directly is
-// what left the view able to wait for ever: nothing armed a timeout, so a
-// request the server dropped, or one sent over a socket that was not connected,
-// showed as "Loading…" with no end and no explanation.
+// The single way to ask for a window; it arms the timeout.
 export function requestMessageContext(request: MessageContextRequest) {
 	clearTimeoutHandle();
 	messageContextError.value = null;
 
 	if (!store.state.isConnected) {
-		// Emitting now would buffer the request until reconnect and answer it
-		// against a context the user has long since navigated away from.
+		// Emitting while disconnected would buffer a request that is stale by reconnect.
 		fail("You are not connected to the server, so this message cannot be loaded.");
 		return;
 	}
@@ -84,14 +67,8 @@ export function clearMessageContextError() {
 socket.on("msg:context", (response: MessageContextResponse & {error?: string}) => {
 	const context = store.state.messageContext;
 
-	// An initial window, a "show older" and a "show newer" all arrive as the same
-	// shape, and two jumps in the same channel are otherwise indistinguishable,
-	// so the echoed requestId is the only thing that identifies a response. A
-	// slow first response would otherwise overwrite a fast second one.
-	//
-	// requestId is compared loosely on purpose: it crosses the socket as JSON and
-	// a proxy or a future caller that stringifies it must not silently strand
-	// every response, which reads to the user as the jump never happening.
+	// The echoed requestId is the only thing that tells responses apart, so a slow
+	// reply cannot overwrite a newer one. It may arrive as a string.
 	if (!context || Number(context.requestId) !== Number(response.requestId)) {
 		return;
 	}
@@ -104,17 +81,12 @@ socket.on("msg:context", (response: MessageContextResponse & {error?: string}) =
 
 	const messages = response.messages || [];
 
-	// The server explains its own empty answers now. Keep the reason even when it
-	// arrives alongside messages: a partial window with a note is more use than a
-	// window that quietly pretends nothing went wrong.
+	// Keep the server's reason even when messages came back too (partial window).
 	messageContextError.value = response.error ?? null;
 
-	// Where the anchor sits in the returned window tells us how much history the
-	// store had on either side of it. When the anchor cannot be located (a store
-	// that does not return dbId), we deliberately claim neither end: the paging
-	// buttons already hide themselves when the edge message has no dbId to page
-	// from, so a false "there is more" is harmless while a false "that is all"
-	// would hide history that exists.
+	// The anchor's position shows how much history exists on each side. If it
+	// cannot be located, claim neither end: a false "more" is harmless, a false
+	// "that is all" would hide history.
 	const anchorIndex =
 		response.anchorDbId === null || response.anchorDbId === undefined
 			? -1
@@ -138,10 +110,7 @@ socket.on("msg:context", (response: MessageContextResponse & {error?: string}) =
 		return;
 	}
 
-	// Initial window. Messages are kept even when the anchor could not be pinned
-	// down: the store resolved the surrounding conversation, and throwing it away
-	// because we cannot highlight one line in it is how a working jump used to
-	// render as "that message is no longer stored".
+	// Initial window. Keep the messages even if the anchor could not be located.
 	store.commit("messageContext", {
 		...context,
 		anchorDbId: response.anchorDbId ?? null,
@@ -154,10 +123,7 @@ socket.on("msg:context", (response: MessageContextResponse & {error?: string}) =
 	});
 });
 
-// A request that was in flight when the socket dropped can never be answered:
-// the reconnect handler clears socket.sendBuffer, so it is not retried, and the
-// server's reply has nowhere to land. Without this the view would sit on its
-// spinner until the 30s timeout, blaming the store for a network problem.
+// A request in flight when the socket drops is never answered, so fail it now.
 watch(
 	() => store.state.isConnected,
 	(connected) => {

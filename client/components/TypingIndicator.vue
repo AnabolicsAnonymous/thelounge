@@ -14,10 +14,7 @@
 	font-size: 0.65em;
 	line-height: 1.2;
 	min-height: calc(1.2em + 4px);
-	/* Inherit the surrounding chat background rather than naming a colour.
-	   --form-bg-color defaults to #fff, and themes predating this component
-	   restyle #form directly instead of setting that variable, which left a
-	   white bar under the input on every such theme. */
+	/* Inherit the chat background; themes restyle #form directly, not --form-bg-color. */
 	background: transparent;
 	color: var(--body-color-muted);
 	display: flex;

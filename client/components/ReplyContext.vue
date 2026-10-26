@@ -39,10 +39,7 @@ export default defineComponent({
 	},
 	emits: ["scroll-to-parent"],
 	setup(props, {emit}) {
-		// Only swallow the click when there is something to scroll to. A disabled
-		// preview still occupies the top of .content, and in the search-results
-		// window the row wrapper listens for clicks to jump to the message — an
-		// unconditional .stop would eat that click and emit nothing.
+		// Only stop the click when there is something to scroll to; search results listen for it.
 		const onClick = (e: MouseEvent) => {
 			if (!props.parentInHistory) {
 				return;

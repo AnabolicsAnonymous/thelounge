@@ -29,9 +29,7 @@
 				</div>
 				<div v-if="network && channel" class="chat-content">
 					<div ref="chat" class="chat" tabindex="-1">
-						<!-- What the observer watches. Deliberately not the button: the
-						     button is sticky, so it never leaves the viewport and would
-						     report itself as intersecting for ever. -->
+						<!-- Observed instead of the sticky button, which never leaves the viewport. -->
 						<div ref="topSentinel" class="search-sentinel" aria-hidden="true" />
 
 						<div v-show="moreResultsAvailable" class="show-more">
@@ -118,13 +116,10 @@ import {useRoute, useRouter} from "vue-router";
 import {switchToChannel} from "../../js/router";
 import {SearchCursor, SearchQuery} from "../../../shared/types/storage";
 
-// Rows the store returns per page. A page that comes back full means it stopped
-// at the limit, so there is more to fetch.
+// Rows the store returns per page; a full page means there may be more.
 const SEARCH_PAGE_SIZE = 100;
 
-// The next page starts loading this far before the user actually reaches the
-// oldest result, so scrolling up stays continuous instead of stopping dead at
-// the top of the list while a request goes out.
+// The next page loads this far before the user reaches the oldest result.
 const AUTOLOAD_MARGIN = "300px 0px 0px 0px";
 
 export default defineComponent({
@@ -145,8 +140,7 @@ export default defineComponent({
 		const loadMoreButton = ref<HTMLButtonElement>();
 		const topSentinel = ref<HTMLDivElement>();
 		const resultsObserver = ref<IntersectionObserver | null>(null);
-		// The observer is bound to a root element for its lifetime, and the scroll
-		// container is behind a v-if, so it can be swapped out under us.
+		// The scroll container is behind a v-if, so it can be swapped out.
 		const observedRoot = ref<HTMLDivElement | null>(null);
 
 		const offset = ref(0);
@@ -188,14 +182,11 @@ export default defineComponent({
 
 		const isSearching = computed(() => !!store.state.messageSearchPendingQuery);
 
-		// A response for the current query has landed. Until it has there is
-		// nothing to call empty, and the store nulls the page size when a new
-		// search starts — which is what keeps "No results found." from flashing
-		// over a search, or over an auto-load, that is still in flight.
+		// The store nulls the page size when a search starts, so "No results found."
+		// does not show while a request is in flight.
 		const hasResponse = computed(() => store.state.messageSearchPageSize !== null);
 
-		// Not shown for a partial page: the server stopped early rather than
-		// reaching the end, so "no results" would be a claim it never made.
+		// Not shown for a partial page: the server stopped early.
 		const showNoResults = computed(
 			() =>
 				!messages.value.length &&
@@ -204,10 +195,8 @@ export default defineComponent({
 				!store.state.messageSearchPartial
 		);
 
-		// Where the next (older) page resumes from. Results are oldest first, so
-		// the oldest row we hold is messages[0]. Undefined means we have nothing to
-		// resume from, which happens when a first page timed out before it found
-		// anything — the only way on from there is to run the search again.
+		// Where the next (older) page resumes from; results are oldest first.
+		// Undefined when a first page timed out empty, so only a new search helps.
 		const nextCursor = computed<SearchCursor | undefined>(() => {
 			const oldest = messages.value[0];
 
@@ -221,33 +210,25 @@ export default defineComponent({
 		const moreResultsAvailable = computed(() => {
 			const pageSize = store.state.messageSearchPageSize;
 
-			// Nothing has come back yet, so there is nothing to page from either.
 			if (pageSize === null) {
 				return false;
 			}
 
-			// A timed-out page is not the end of the history, it is the server
-			// giving up part way through one. Hiding the control here is what left
-			// the user stuck with no way to ask for the rest.
+			// A timed-out page is not the end of the history.
 			if (store.state.messageSearchPartial) {
 				return true;
 			}
 
-			// The store tells us how many rows the last page held. A short page is
-			// the end of the history; the accumulated result count cannot say that,
-			// because an empty page leaves it unchanged.
+			// A short page is the end of the history.
 			if (pageSize < SEARCH_PAGE_SIZE) {
 				return false;
 			}
 
-			// Paging is keyset now, so without a storage id on the oldest result
-			// there is nothing to resume from.
+			// Paging is keyset: it needs a storage id on the oldest result.
 			return nextCursor.value !== undefined;
 		});
 
-		// Scrolling to the top must not re-fire a statement that just timed out —
-		// it would time out again, once per scroll, against a multi-million row
-		// table. After a partial page the user has to ask for it deliberately.
+		// Do not auto-retry a page that timed out; the user asks explicitly.
 		const canAutoLoad = computed(
 			() =>
 				moreResultsAvailable.value &&
@@ -303,10 +284,8 @@ export default defineComponent({
 			el.scrollTop = el.scrollHeight;
 		};
 
-		// Put the user back on the result they jumped from rather than at the
-		// bottom of a list they had already scrolled through. The id is passed in
-		// rather than read from the store, because the caller clears the marker as
-		// it consumes it and this runs after an await.
+		// Scrolls back to the result the user jumped from. The id is a parameter
+		// because the caller clears the store marker before this runs.
 		const restoreScrollPosition = async (jumpedTo: number | null) => {
 			await nextTick();
 
@@ -341,13 +320,8 @@ export default defineComponent({
 		};
 
 		const doSearch = (force = false) => {
-			// Route watchers are pre-flush: Vue runs them when the route ref changes,
-			// which is BEFORE it unmounts this component. So navigating away — which
-			// is exactly what clicking a result to jump does — fires the query
-			// watcher one last time while we are still mounted, with the route
-			// already pointing elsewhere. Without this guard that final call runs a
-			// search for an empty term and wipes the results we are about to come
-			// back to.
+			// This watcher still fires while navigating away, before unmount, with the
+			// route already pointing elsewhere; do not search for an empty term then.
 			if (route.name !== "SearchResults") {
 				return;
 			}
@@ -358,11 +332,7 @@ export default defineComponent({
 
 			const jumpedTo = store.state.messageSearchJumpedTo;
 
-			// Returning from a jump remounts this component with the same query.
-			// Re-running the search would make the user pay for the whole scan a
-			// second time for results we are still holding, so reuse them; the
-			// jumped-from marker is what tells us this is a return and not a fresh
-			// visit that should see messages sent in the meantime.
+			// Returning from a jump (marker set) reuses the held results.
 			if (
 				!force &&
 				jumpedTo !== null &&
@@ -372,9 +342,7 @@ export default defineComponent({
 			) {
 				offset.value = store.state.messageSearchLastQuery?.offset ?? 0;
 
-				// Consume the marker: it means "this one visit is a return from a
-				// jump". Left set, it would still be there on the next visit to the
-				// same query and serve those stale results instead of searching.
+				// Consume the marker so the next visit searches afresh.
 				store.commit("messageSearchJumpedTo", null);
 				void restoreScrollPosition(jumpedTo);
 				return;
@@ -398,24 +366,20 @@ export default defineComponent({
 				return;
 			}
 
-			// One page in flight at a time. The observer can fire repeatedly while a
-			// request is out — a resize, a prepend, the user scrolling — and every
-			// extra emit is another index walk over the whole channel.
+			// One page in flight at a time; the observer can fire repeatedly.
 			if (store.state.messageSearchPendingQuery || !store.state.isConnected) {
 				return;
 			}
 
 			const cursor = nextCursor.value;
 
-			// Only reachable after a first page that timed out with nothing in it,
-			// so there is no row to resume from and "older" means the search itself.
+			// No row to resume from (first page timed out empty): "older" re-runs the search.
 			if (!cursor) {
 				doSearch(true);
 				return;
 			}
 
-			// Still bumped, but only to seed the display ids of the next page; the
-			// cursor below is what actually moves the window.
+			// Only seeds display ids; the cursor below moves the window.
 			offset.value += SEARCH_PAGE_SIZE;
 
 			if (chat.value) {
@@ -442,11 +406,8 @@ export default defineComponent({
 			}
 		};
 
-		// Rebinds the observer to the current scroll container and, more
-		// importantly, re-arms it. An IntersectionObserver only reports *changes*,
-		// so a sentinel that never left the viewport after a load would never
-		// report again and paging would stall at whatever the first page left on
-		// screen; unobserve/observe re-delivers the current state instead.
+		// Rebinds and re-arms the observer: it only reports changes, so unobserve/observe
+		// re-delivers the current state when the sentinel is still in view.
 		const syncObserver = async () => {
 			await nextTick();
 
@@ -476,9 +437,7 @@ export default defineComponent({
 		};
 
 		const jump = (message: ClientMessage, event: MouseEvent) => {
-			// A click that ends a text selection, or that lands on a link or a nick,
-			// belongs to that element. Same rule Message.vue applies before opening
-			// its context menu.
+			// Selections, links and nicks handle their own clicks.
 			const target = event.target as HTMLElement | null;
 
 			if (
@@ -499,8 +458,7 @@ export default defineComponent({
 			} else if (message.msgid) {
 				query.msgid = message.msgid;
 			} else {
-				// Nothing to look the message up by, so a jump could only land on the
-				// "no longer stored" empty state.
+				// Nothing to look the message up by.
 				return;
 			}
 
@@ -513,16 +471,9 @@ export default defineComponent({
 			});
 		};
 
+		// One watcher, so a navigation that changes both runs one search.
 		watch(
-			() => route.params.id,
-			() => {
-				doSearch();
-				setActiveChannel();
-			}
-		);
-
-		watch(
-			() => route.query,
+			() => [route.params.id, route.query] as const,
 			() => {
 				doSearch();
 				setActiveChannel();
@@ -538,22 +489,17 @@ export default defineComponent({
 				const el = chat.value;
 
 				if (el) {
-					// Hold the viewport still over the content the user was already
-					// reading: the prepended page grew the scroll height above them.
+					// Keep the viewport still after the prepend.
 					const currentChatHeight = el.scrollHeight;
 					el.scrollTop = oldScrollTop.value + currentChatHeight - oldChatHeight.value;
 				}
 			}
 
-			// Only after the scroll has been fixed up, so the sentinel is measured
-			// where it ends up rather than where the prepend briefly put it.
+			// After the scroll fix-up, so the sentinel is measured in its final place.
 			await syncObserver();
 		});
 
-		// Reconnecting hands us a new socket, and the answer to a search issued on
-		// the old one is never delivered — socket-events/search.ts drops the
-		// pending query for that reason. Without this the view sits empty with no
-		// spinner and no results until the user retypes the query.
+		// A search sent on the old socket is never answered after a reconnect; re-run it.
 		watch(
 			() => store.state.isConnected,
 			(connected) => {
@@ -567,9 +513,7 @@ export default defineComponent({
 			}
 		);
 
-		// Covers both ends of "there is more to fetch": arm the observer once a
-		// first page says so, and drop it the moment a page says the history ran
-		// out, so an idle search view is not holding an observer for nothing.
+		// Arm the observer while more pages exist; drop it once the history runs out.
 		watch(canAutoLoad, () => {
 			void syncObserver();
 		});
@@ -591,9 +535,7 @@ export default defineComponent({
 
 			eventbus.off("escapekey", closeSearch);
 			eventbus.off("re-search", reSearch);
-			// Deliberately not clearing the results: jumping to a message unmounts
-			// this view, and throwing them away here means the way back is a second
-			// full search. clearSearchState() runs when the query actually changes.
+			// Results are kept for the way back from a jump; clearSearchState() runs when the query changes.
 		});
 
 		return {

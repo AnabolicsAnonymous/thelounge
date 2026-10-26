@@ -154,11 +154,7 @@ export default defineComponent({
 					},
 				})
 				.then((failure) => {
-					// vue-router 4 RESOLVES with a failure object rather than
-					// rejecting with a NavigationDuplicated error the way v3 did, so
-					// the old .catch never ran and re-submitting the same term did
-					// nothing at all. That matters now that a first page can come back
-					// partial, because hitting enter again is the obvious retry.
+					// vue-router 4 resolves with a failure object instead of rejecting.
 					if (isNavigationFailure(failure, NavigationFailureType.duplicated)) {
 						eventbus.emit("re-search");
 					}

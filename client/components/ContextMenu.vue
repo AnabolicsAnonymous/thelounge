@@ -213,8 +213,7 @@ export default defineComponent({
 			const {network, channel} = store.state.activeChannel;
 			const newItems = generateMessageContextMenu(data.message, channel, network);
 
-			// Nothing actionable for this message: leave the browser's own menu alone
-			// rather than opening an empty box.
+			// Nothing actionable: leave the browser's own menu alone.
 			if (newItems.length === 0) {
 				return;
 			}
