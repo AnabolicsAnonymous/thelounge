@@ -1,6 +1,8 @@
 import * as cheerio from "cheerio";
 import type {Element} from "domhandler";
 import got from "got";
+import dns from "dns";
+import net from "net";
 import {URL} from "url";
 import mime from "mime-types";
 
@@ -21,6 +23,66 @@ type FetchRequest = {
 const currentFetchPromises = new Map<string, Promise<FetchRequest>>();
 const imageTypeRegex = /^image\/.+/;
 const mediaTypeRegex = /^(audio|video)\/.+/;
+
+// Previews are fetched by the server, so they must not reach loopback, private,
+// link-local (cloud metadata) or other non-public addresses. IPv4 rules also
+// match IPv4-mapped IPv6 addresses.
+const blockedAddresses = new net.BlockList();
+
+for (const [address, prefix] of [
+	["0.0.0.0", 8],
+	["10.0.0.0", 8],
+	["100.64.0.0", 10],
+	["127.0.0.0", 8],
+	["169.254.0.0", 16],
+	["172.16.0.0", 12],
+	["192.0.0.0", 24],
+	["192.168.0.0", 16],
+	["198.18.0.0", 15],
+	["224.0.0.0", 4],
+	["240.0.0.0", 4],
+] as const) {
+	blockedAddresses.addSubnet(address, prefix, "ipv4");
+}
+
+for (const [address, prefix] of [
+	["::", 96], // unspecified, loopback and IPv4-compatible
+	["64:ff9b:1::", 48],
+	["100::", 64],
+	["fc00::", 7],
+	["fe80::", 10],
+	["ff00::", 8],
+] as const) {
+	blockedAddresses.addSubnet(address, prefix, "ipv6");
+}
+
+function isBlockedAddress(address: string) {
+	const family = net.isIP(address);
+	return family !== 0 && blockedAddresses.check(address, family === 6 ? "ipv6" : "ipv4");
+}
+
+// Checking the addresses got actually connects to leaves no window for DNS rebinding.
+function publicOnlyLookup(
+	hostname: string,
+	options: dns.LookupOptions,
+	callback: (err: Error | null, address?: any, family?: number) => void
+) {
+	dns.lookup(hostname, {...options, all: true}, (err, addresses) => {
+		if (err) {
+			return callback(err);
+		}
+
+		if (addresses.some((a) => isBlockedAddress(a.address))) {
+			return callback(new Error(`${hostname} resolves to a non-public address`));
+		}
+
+		if (options.all) {
+			return callback(null, addresses);
+		}
+
+		callback(null, addresses[0].address, addresses[0].family);
+	});
+}
 
 export default function (client: Client, chan: Chan, msg: Msg, cleanText: string) {
 	if (!Config.values.prefetch) {
@@ -64,10 +126,11 @@ export default function (client: Client, chan: Chan, msg: Msg, cleanText: string
 			.then((res) => {
 				parse(msg, chan, preview, res, client);
 			})
-			.catch((err) => {
+			.catch(() => {
+				// The underlying error would tell the user which hosts and ports exist
 				preview.type = "error";
 				preview.error = "message";
-				preview.message = err.message;
+				preview.message = "The link could not be loaded.";
 				emitPreview(client, chan, msg, preview);
 			});
 
@@ -425,6 +488,16 @@ function fetch(uri: string, headers: Record<string, string>) {
 				timeout: prefetchTimeout || 5000, // milliseconds
 				headers: getRequestHeaders(headers),
 				localAddress: Config.values.bind,
+				lookup: publicOnlyLookup as any,
+				hooks: {
+					beforeRedirect: [
+						(options) => {
+							if (!normalizeURL(String(options.url))) {
+								throw new Error("Redirect target is not allowed");
+							}
+						},
+					],
+				},
 			});
 
 			gotStream
@@ -506,6 +579,12 @@ function normalizeURL(link: string, baseLink?: string, disallowHttp = false) {
 
 		// Do not fetch links without hostname or ones that contain authorization
 		if (!url.hostname || url.username || url.password) {
+			return undefined;
+		}
+
+		// got turns http://unix:/path into a request over that UNIX socket. Address
+		// literals never reach the DNS lookup, so they are checked here.
+		if (url.hostname === "unix" || isBlockedAddress(url.hostname.replace(/^\[|\]$/g, ""))) {
 			return undefined;
 		}
 
