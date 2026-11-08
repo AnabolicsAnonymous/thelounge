@@ -8,6 +8,8 @@ import changelog from "../server/plugins/changelog";
 
 import sinon from "ts-sinon";
 import ClientManager from "../server/clientManager";
+import Client from "../server/client";
+import Helper from "../server/helper";
 
 describe("Server", function () {
 	let server: import("http").Server;
@@ -24,6 +26,10 @@ describe("Server", function () {
 			}
 
 			if (args.length > 0 && args[0].startsWith("run `chmod")) {
+				return;
+			}
+
+			if (args.length > 0 && args[0].startsWith("Authentication")) {
 				return;
 			}
 
@@ -61,6 +67,14 @@ describe("Server", function () {
 			expect(response.statusCode).to.equal(200);
 			expect(body.name).to.equal("The Lounge");
 			expect(response.headers["content-type"]).to.equal("application/manifest+json");
+		});
+
+		it("should not allow the client to be framed", async () => {
+			const response = await got(webURL);
+			expect(response.headers["x-frame-options"]).to.equal("DENY");
+			expect(response.headers["content-security-policy"]).to.include(
+				"frame-ancestors 'none'"
+			);
 		});
 	});
 
@@ -153,6 +167,226 @@ describe("Server", function () {
 					expect(data.token).to.be.undefined;
 
 					resolve();
+				});
+			}));
+	});
+
+	describe("WebSockets in private mode", function () {
+		const rawToken = "a".repeat(128);
+		const otherRawToken = "b".repeat(128);
+		const password = "probe password";
+		let probe: Client | undefined;
+		let findClientStub: sinon.SinonStub;
+		let saveUserStub: sinon.SinonStub;
+		let errorStub: sinon.SinonStub;
+		let socket: ReturnType<typeof io>;
+
+		beforeAll(function () {
+			Config.values.public = false;
+			findClientStub = sinon
+				.stub(ClientManager.prototype, "findClient")
+				.callsFake(function (this: ClientManager, name: string) {
+					if (name !== "probe") {
+						return undefined;
+					}
+
+					if (!probe) {
+						probe = new Client(this, "probe", {
+							log: false,
+							password: Helper.password.hash(password),
+							sessions: {
+								[Client.prototype.calculateTokenHash(rawToken)]: {},
+								[Client.prototype.calculateTokenHash(otherRawToken)]: {},
+							},
+						} as any);
+						probe.save = (() => {}) as any;
+					}
+
+					return probe;
+				});
+		});
+
+		beforeAll(function () {
+			saveUserStub = sinon
+				.stub(ClientManager.prototype, "saveUser")
+				.callsFake((_client, callback) => callback?.());
+		});
+
+		afterAll(function () {
+			findClientStub.restore();
+			saveUserStub.restore();
+			Config.values.public = true;
+		});
+
+		beforeEach(function () {
+			errorStub = sinon.stub(log, "error");
+			socket = io(webURL, {
+				path: "/socket.io/",
+				autoConnect: false,
+				reconnection: false,
+				timeout: 1000,
+				transports: ["websocket"],
+			});
+			setTimeout(() => socket.open(), 1);
+		});
+
+		afterEach(function () {
+			socket.close();
+			errorStub.restore();
+		});
+
+		for (const token of [1, true, [], {}, ["a"]]) {
+			it(`should fail authentication for token ${JSON.stringify(token)}`, () =>
+				new Promise<void>((resolve) => {
+					socket.on("auth:start", () => {
+						socket.emit("auth:perform", {user: "probe", token});
+					});
+					socket.on("auth:failed", () => {
+						expect(errorStub.called).to.be.false;
+						resolve();
+					});
+				}));
+		}
+
+		it("should ignore malformed payloads", () =>
+			new Promise<void>((resolve) => {
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+				socket.on("init", () => {
+					probe!.mentions = [{msgId: 1} as any];
+
+					socket.emit("input", {target: 1});
+					socket.emit("input", {target: 1, text: ["/quit"]});
+					socket.emit("mute:change");
+					socket.emit("mute:change", null);
+					socket.emit("network:new", {channels: [null], userDisconnected: true});
+					socket.emit("network:new", {channels: [{type: 1}], userDisconnected: true});
+					socket.emit("network:new", {join: 1, userDisconnected: true});
+					socket.emit("search", {searchTerm: "a", channelName: 1, offset: 0});
+					socket.emit("change-password", {new_password: 1, verify_password: 1});
+					socket.emit("mentions:dismiss", 999);
+					socket.emit("mentions:get");
+				});
+				socket.on("mentions:list", (mentions) => {
+					expect(mentions).to.have.lengthOf(1);
+					expect(errorStub.called).to.be.false;
+					resolve();
+				});
+			}));
+
+		for (const [reverseProxy, expected] of [
+			[true, "198.51.100.7"],
+			[2, "203.0.113.9"],
+		] as const) {
+			it(`should take the client address from X-Forwarded-For with reverseProxy ${reverseProxy}`, () =>
+				new Promise<void>((resolve) => {
+					Config.values.reverseProxy = reverseProxy;
+
+					const proxied = io(webURL, {
+						path: "/socket.io/",
+						reconnection: false,
+						transports: ["websocket"],
+						extraHeaders: {
+							"X-Forwarded-For": "192.0.2.1, 203.0.113.9, 198.51.100.7",
+						},
+					});
+
+					proxied.on("auth:start", () => {
+						proxied.emit("auth:perform", {user: "probe", token: rawToken});
+					});
+					proxied.on("init", () => proxied.emit("sessions:get"));
+					proxied.on("sessions:list", (sessions: {current: boolean; ip: string}[]) => {
+						Config.values.reverseProxy = false;
+						proxied.close();
+						expect(sessions.find((s) => s.current)?.ip).to.equal(expected);
+						resolve();
+					});
+				}));
+		}
+
+		it("should sign other sessions out on a password change", () =>
+			new Promise<void>((resolve) => {
+				const other = io(webURL, {
+					path: "/socket.io/",
+					reconnection: false,
+					transports: ["websocket"],
+				});
+				let signedOut = false;
+				let pending = 2;
+
+				const done = () => {
+					if (--pending === 0) {
+						expect(signedOut).to.be.true;
+						resolve();
+					}
+				};
+
+				other.on("auth:start", () => {
+					other.emit("auth:perform", {user: "probe", token: otherRawToken});
+				});
+				other.on("sign-out", () => {
+					signedOut = true;
+				});
+				other.on("disconnect", done);
+				other.on("init", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+
+				socket.on("init", () => {
+					socket.emit("change-password", {
+						old_password: password,
+						new_password: password,
+						verify_password: password,
+					});
+				});
+				socket.on("change-password", (result) => {
+					expect(result.success).to.be.true;
+					expect(Object.keys(probe!.config.sessions)).to.deep.equal([
+						Client.prototype.calculateTokenHash(rawToken),
+					]);
+					done();
+				});
+			}));
+
+		it("should check one password at a time per connection", () =>
+			new Promise<void>((resolve) => {
+				const compareSpy = sinon.spy(Helper.password, "compare");
+
+				socket.on("auth:start", () => {
+					for (let i = 0; i < 3; i++) {
+						socket.emit("auth:perform", {user: "probe", password: "wrong"});
+					}
+				});
+				socket.on("auth:failed", () => {
+					setTimeout(() => {
+						compareSpy.restore();
+						expect(compareSpy.callCount).to.equal(1);
+						resolve();
+					}, 300);
+				});
+			}));
+
+		it("should stop checking passwords after repeated failures", () =>
+			new Promise<void>((resolve) => {
+				const compareSpy = sinon.spy(Helper.password, "compare");
+				let attempts = 0;
+
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", password: "wrong"});
+				});
+				socket.on("auth:failed", () => {
+					attempts++;
+
+					// Earlier tests may already have failed from this address
+					if (compareSpy.callCount < attempts) {
+						compareSpy.restore();
+						expect(attempts).to.be.at.most(6);
+						resolve();
+						return;
+					}
+
+					socket.emit("auth:perform", {user: "probe", password: "wrong"});
 				});
 			}));
 	});

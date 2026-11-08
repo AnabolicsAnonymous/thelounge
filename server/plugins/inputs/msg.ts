@@ -44,7 +44,7 @@ const input: PluginInputHandler = function (network, chan, cmd, args, extras) {
 			const char = targetName[0];
 
 			if (
-				network.irc.network.options.CHANTYPES &&
+				Array.isArray(network.irc.network.options.CHANTYPES) &&
 				network.irc.network.options.CHANTYPES.includes(char)
 			) {
 				chan.pushMessage(

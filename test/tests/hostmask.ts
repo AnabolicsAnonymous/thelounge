@@ -108,4 +108,16 @@ describe("compareWithWildcard", function () {
 			expect(Helper.compareWithWildcard(t[0], t[1])).to.be.false;
 		});
 	}
+
+	it("should not backtrack on many wildcards", function () {
+		const start = Date.now();
+		expect(Helper.compareWithWildcard("*a".repeat(6), "a".repeat(60) + "b")).to.be.false;
+		expect(Helper.compareWithWildcard("*a".repeat(6), "b" + "a".repeat(60))).to.be.true;
+		expect(Date.now() - start).to.be.below(100);
+	});
+
+	it("should treat regex characters literally", function () {
+		expect(Helper.compareWithWildcard("a.c", "abc")).to.be.false;
+		expect(Helper.compareWithWildcard("[a]+", "[a]+")).to.be.true;
+	});
 });

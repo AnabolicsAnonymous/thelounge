@@ -38,7 +38,8 @@ export default <IrcEventHandler>function (irc, network) {
 		} else {
 			const port = parseInt(values.port, 10);
 
-			if (isNaN(port)) {
+			// Out-of-range ports make the reconnect throw and would be saved to the user's config
+			if (!(port >= 1 && port <= 65535)) {
 				return;
 			}
 

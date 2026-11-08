@@ -8,6 +8,8 @@ import Network from "../../server/models/network";
 import Config from "../../server/config";
 import STSPolicies from "../../server/plugins/sts";
 import ClientCertificate from "../../server/plugins/clientCertificate";
+import log from "../../server/log";
+import util from "../util";
 
 describe("Network", function () {
 	let stsPoliciesRefreshStub: sinon.SinonStub<unknown[], void>;
@@ -154,6 +156,18 @@ describe("Network", function () {
 			});
 			expect(network2.validate({} as any)).to.be.true;
 			expect(network2.username).to.equal("InvalidNick");
+		});
+
+		it("should replace out-of-range ports with the defaults", function () {
+			const network = new Network({
+				host: "localhost",
+				port: 99999999,
+				proxyPort: -1,
+			});
+
+			expect(network.validate({} as any)).to.be.true;
+			expect(network.port).to.equal(6667);
+			expect(network.proxyPort).to.equal(1080);
 		});
 
 		it("should enforce lockNetwork", function () {
@@ -329,6 +343,48 @@ describe("Network", function () {
 
 			STSPolicies.update("irc.example.com", 7000, 0); // Cleanup
 			expect(STSPolicies.get("irc.example.com")).to.be.null;
+		});
+
+		it("should drop lines that make a handler throw instead of throwing out of the socket", function () {
+			const client = {idMsg: 1, emit() {}, config: {browser: {}}};
+			const network: any = new Network({host: "irc.example.com"});
+			network.createIrcFramework(client);
+
+			const errorStub = sinon.stub(log, "error");
+			let thrown = 0;
+
+			// Each of these throws inside irc-framework or one of our handlers
+			network.irc.on("join", () => {
+				thrown++;
+				throw new Error("handler failure");
+			});
+
+			try {
+				for (const line of [
+					":irc.example.com 005 me CHANMODES :are supported by this server",
+					":irc.example.com 005 me CHANTYPES :are supported by this server",
+					":irc.example.com 333 me #chan",
+					":x!u@h JOIN #chan",
+					"CAP",
+				]) {
+					expect(() => {
+						network.irc.connection.addReadBuffer(line);
+					}).to.not.throw();
+				}
+			} finally {
+				errorStub.restore();
+			}
+
+			expect(thrown).to.equal(1);
+			expect(errorStub.callCount).to.equal(5);
+		});
+	});
+
+	describe("#getChannel(name)", function () {
+		it("should return undefined for a missing name", function () {
+			const network = util.createNetwork();
+			expect(network.getChannel(undefined)).to.be.undefined;
+			expect(network.getChannel("#test-channel")).to.equal(network.channels[1]);
 		});
 	});
 

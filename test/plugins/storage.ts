@@ -1,7 +1,9 @@
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import net from "net";
 import {expect} from "vitest";
+import sinon from "ts-sinon";
 import util from "../util";
 import Config from "../../server/config";
 import storage from "../../server/plugins/storage";
@@ -37,7 +39,12 @@ describe("Image storage", function () {
 	let irc: any;
 	let network: any;
 
+	let addressCheckStub: sinon.SinonStub;
+
 	beforeAll(function () {
+		// The fixture server listens on loopback, which previews refuse to fetch
+		addressCheckStub = sinon.stub(net.BlockList.prototype, "check").returns(false);
+
 		app = util.createWebserver();
 		app.get("/real-test-image.png", function (_req: any, res: any) {
 			res.sendFile(testImagePath);
@@ -57,6 +64,8 @@ describe("Image storage", function () {
 	});
 
 	afterAll(function () {
+		addressCheckStub.restore();
+
 		return new Promise<void>((resolve) => {
 			connection.close(() => resolve());
 		});

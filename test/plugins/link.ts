@@ -1,5 +1,7 @@
 import path from "path";
+import net from "net";
 import {expect} from "vitest";
+import sinon from "ts-sinon";
 import util from "../util";
 import Config from "../../server/config";
 import link from "../../server/plugins/irc-events/link";
@@ -23,8 +25,12 @@ Vivamus bibendum vulputate tincidunt. Sed vitae ligula felis.`;
 	let _makeUrl: (path: string) => string;
 	let irc: any;
 	let network: any;
+	let addressCheckStub: sinon.SinonStub;
 
 	beforeEach(function () {
+		// The fixture server listens on loopback, which previews refuse to fetch
+		addressCheckStub = sinon.stub(net.BlockList.prototype, "check").returns(false);
+
 		return new Promise<void>((resolve) => {
 			app = util.createWebserver();
 			app.get("/real-test-image.png", function (req, res) {
@@ -46,6 +52,8 @@ Vivamus bibendum vulputate tincidunt. Sed vitae ligula felis.`;
 	});
 
 	afterEach(function () {
+		addressCheckStub.restore();
+
 		return new Promise<void>((resolve) => {
 			connection.close(() => resolve());
 		});
@@ -773,6 +781,104 @@ Vivamus bibendum vulputate tincidunt. Sed vitae ligula felis.`;
 			};
 
 			irc.on("msg:preview", cb);
+		});
+	});
+});
+
+describe("Link plugin address filtering", function () {
+	let app;
+	let connection: any;
+	let port: number;
+	let literalHost: string;
+	let irc: any;
+	let network: any;
+	let fetched: string[];
+
+	beforeEach(function () {
+		return new Promise<void>((resolve) => {
+			fetched = [];
+			app = util.createWebserver();
+			app.use((req, res, next) => {
+				fetched.push(req.path);
+				next();
+			});
+			// Bound to whichever address "localhost" resolves to first, so that
+			// fetching http://localhost would succeed without the filter
+			connection = app.listen(0, "localhost", () => {
+				const address = connection.address() as any;
+				port = address.port;
+				literalHost = address.family === "IPv6" ? `[${address.address}]` : address.address;
+				resolve();
+			});
+
+			irc = util.createClient();
+			network = util.createNetwork();
+			Config.values.prefetchStorage = false;
+		});
+	});
+
+	afterEach(function () {
+		return new Promise<void>((resolve) => {
+			connection.close(() => resolve());
+		});
+	});
+
+	for (const url of [
+		"http://127.0.0.1:1/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/",
+		"http://192.168.1.1/",
+		"http://2130706433/",
+		"http://0x7f000001/",
+		"http://unix:/var/run/docker.sock:/info",
+	]) {
+		it(`should not fetch ${url}`, function () {
+			const message = irc.createMessage({text: url});
+			link(irc, network.channels[0], message, message.text);
+			expect(message.previews).to.be.empty;
+		});
+	}
+
+	it("should not fetch a hostname that resolves to loopback", function () {
+		return new Promise<void>((resolve) => {
+			const message = irc.createMessage({text: `http://localhost:${port}/secret`});
+			link(irc, network.channels[0], message, message.text);
+
+			irc.once("msg:preview", function (data) {
+				expect(data.preview.type).to.equal("error");
+				expect(data.preview.message).to.equal("The link could not be loaded.");
+				expect(fetched).to.be.empty;
+				resolve();
+			});
+		});
+	});
+
+	it("should not follow a redirect to a non-public address", function () {
+		// Let the first hop through so the redirect is what gets checked
+		const addressCheckStub = sinon.stub(net.BlockList.prototype, "check").returns(true);
+		addressCheckStub.onFirstCall().returns(false);
+
+		const redirector = util.createWebserver();
+		redirector.get("/redirect", (req, res) =>
+			res.redirect(`http://${literalHost}:${port}/secret`)
+		);
+
+		return new Promise<void>((resolve) => {
+			const redirectorConnection = redirector.listen(0, "127.0.0.1", () => {
+				const redirectorPort = (redirectorConnection.address() as any).port;
+				const message = irc.createMessage({
+					text: `http://127.0.0.1:${redirectorPort}/redirect`,
+				});
+				link(irc, network.channels[0], message, message.text);
+
+				irc.once("msg:preview", function (data) {
+					addressCheckStub.restore();
+					redirectorConnection.close();
+					expect(data.preview.type).to.equal("error");
+					expect(fetched).to.be.empty;
+					resolve();
+				});
+			});
 		});
 	});
 });

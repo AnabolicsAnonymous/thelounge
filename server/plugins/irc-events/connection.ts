@@ -250,9 +250,14 @@ export default <IrcEventHandler>function (irc, network) {
 	});
 
 	irc.on("server options", function (data) {
+		// irc-framework stores `true` for a PREFIX or CHANTYPES token sent without a value
+		if (!Array.isArray(data.options.PREFIX)) {
+			data.options.PREFIX = [];
+		}
+
 		network.serverOptions.PREFIX.update(data.options.PREFIX);
 
-		if (data.options.CHANTYPES) {
+		if (Array.isArray(data.options.CHANTYPES)) {
 			network.serverOptions.CHANTYPES = data.options.CHANTYPES;
 		}
 

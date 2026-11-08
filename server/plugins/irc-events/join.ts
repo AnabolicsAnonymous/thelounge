@@ -45,9 +45,17 @@ export default <IrcEventHandler>function (irc, network) {
 	};
 
 	irc.on("join", function (data) {
+		if (typeof data.channel !== "string" || !data.channel) {
+			return;
+		}
+
 		let chan = network.getChannel(data.channel);
 
 		if (typeof chan === "undefined") {
+			if (!network.canAddChannel()) {
+				return;
+			}
+
 			chan = client.createChannel({
 				name: data.channel,
 				state: ChanState.JOINED,

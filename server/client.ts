@@ -310,6 +310,15 @@ class Client {
 			let badChanConf = false;
 
 			args.channels.forEach((chan: ChanConfig) => {
+				if (
+					!_.isPlainObject(chan) ||
+					typeof chan.name !== "string" ||
+					(chan.type && typeof chan.type !== "string")
+				) {
+					badChanConf = true;
+					return;
+				}
+
 				const type = ChanType[(chan.type || "channel").toUpperCase()];
 
 				if (!chan.name || !type) {
@@ -320,7 +329,7 @@ class Client {
 				channels.push(
 					client.createChannel({
 						name: chan.name,
-						key: chan.key || "",
+						key: typeof chan.key === "string" ? chan.key : "",
 						type: type,
 						muted: chan.muted,
 					})
@@ -338,7 +347,7 @@ class Client {
 			}
 			// `join` is kept for backwards compatibility when updating from versions <2.0
 			// also used by the "connect" window
-		} else if (args.join) {
+		} else if (typeof args.join === "string" && args.join) {
 			channels = args.join
 				.replace(/,/g, " ")
 				.split(/\s+/g)
@@ -744,7 +753,14 @@ class Client {
 				? {time: Math.floor(query.before.time), id: Math.floor(query.before.id)}
 				: undefined;
 
-		const sanitized: SearchQuery = {...query, searchTerm, offset, before};
+		const sanitized: SearchQuery = {
+			...query,
+			networkUuid: typeof query.networkUuid === "string" ? query.networkUuid : "",
+			channelName: typeof query.channelName === "string" ? query.channelName : "",
+			searchTerm,
+			offset,
+			before,
+		};
 
 		// The client drops any response whose echoed query differs from the one it
 		// is waiting on, and never clears its spinner if it does. So sanitisation

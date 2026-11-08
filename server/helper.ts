@@ -1,4 +1,3 @@
-import _ from "lodash";
 import path from "path";
 import os from "os";
 import fs from "fs";
@@ -127,16 +126,35 @@ function compareWithWildcard(a: string, b: string) {
 	// how to escape the escape char '\', which is valid in a nick,
 	// whereas the wildcards tend not to be (as per RFC1459).
 
-	// The "*" wildcard is ".*" in regex, "?" is "."
-	// so we tokenize and join with the proper char back together,
-	// escaping any other regex modifier
-	const wildmany_split = a.split("*").map((sub) => {
-		const wildone_split = sub.split("?").map((p) => _.escapeRegExp(p));
-		return wildone_split.join(".");
-	});
-	const user_regex = wildmany_split.join(".*");
-	const re = new RegExp(`^${user_regex}$`, "i"); // case insensitive
-	return re.test(b);
+	// Matched without a regex: a pattern like "*a*a*a*a" backtracks exponentially
+	// there. Greedy matching that only ever retries from the last "*" is O(n*m).
+	const pattern = a.toLowerCase();
+	const subject = (b ?? "").toLowerCase();
+	let p = 0;
+	let s = 0;
+	let star = -1;
+	let starMatch = 0;
+
+	while (s < subject.length) {
+		if (p < pattern.length && (pattern[p] === "?" || pattern[p] === subject[s])) {
+			p++;
+			s++;
+		} else if (p < pattern.length && pattern[p] === "*") {
+			star = p++;
+			starMatch = s;
+		} else if (star !== -1) {
+			p = star + 1;
+			s = ++starMatch;
+		} else {
+			return false;
+		}
+	}
+
+	while (pattern[p] === "*") {
+		p++;
+	}
+
+	return p === pattern.length;
 }
 
 function catch_to_error(prefix: string, err: any): Error {

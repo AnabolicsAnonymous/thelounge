@@ -104,7 +104,7 @@ export type ConfigType = {
 	host: string | undefined;
 	port: number;
 	bind: string | undefined;
-	reverseProxy: boolean;
+	reverseProxy: boolean | number;
 	maxHistory: number;
 	https: Https;
 	theme: string;

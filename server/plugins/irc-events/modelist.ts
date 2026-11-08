@@ -4,11 +4,14 @@ import Msg from "../../models/msg";
 import {MessageType} from "../../../shared/types/msg";
 import {SpecialChanType, ChanType} from "../../../shared/types/chan";
 
+// The lists are stored and sent to the browser as a whole, and a server can make them any size
+const MAX_LIST_ENTRIES = 1000;
+
 export default <IrcEventHandler>function (irc, network) {
 	const client = this;
 
 	irc.on("banlist", (list) => {
-		const data = list.bans.map((ban) => ({
+		const data = list.bans.slice(0, MAX_LIST_ENTRIES).map((ban) => ({
 			hostmask: ban.banned,
 			banned_by: ban.banned_by,
 			banned_at: ban.banned_at * 1000,
@@ -18,7 +21,7 @@ export default <IrcEventHandler>function (irc, network) {
 	});
 
 	irc.on("inviteList", (list) => {
-		const data = list.invites.map((invite) => ({
+		const data = list.invites.slice(0, MAX_LIST_ENTRIES).map((invite) => ({
 			hostmask: invite.invited,
 			invited_by: invite.invited_by,
 			invited_at: invite.invited_at * 1000,
@@ -60,6 +63,10 @@ export default <IrcEventHandler>function (irc, network) {
 		let chan = network.getChannel(chanName);
 
 		if (typeof chan === "undefined") {
+			if (!network.canAddChannel()) {
+				return;
+			}
+
 			chan = client.createChannel({
 				type: ChanType.SPECIAL,
 				special: type,

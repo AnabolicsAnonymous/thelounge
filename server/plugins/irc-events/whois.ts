@@ -20,7 +20,7 @@ export default <IrcEventHandler>function (irc, network) {
 
 		if (typeof chan === "undefined") {
 			// Do not create new windows for errors as they may contain illegal characters
-			if (data.error) {
+			if (data.error || !network.canAddChannel()) {
 				chan = network.getLobby();
 			} else {
 				chan = client.createChannel({

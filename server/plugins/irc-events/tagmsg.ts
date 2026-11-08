@@ -28,6 +28,10 @@ export default <IrcEventHandler>function (irc, network) {
 
 		let target = data.target;
 
+		if (typeof target !== "string") {
+			return;
+		}
+
 		if (target.toLowerCase() === irc.user.nick.toLowerCase()) {
 			target = data.nick;
 		}

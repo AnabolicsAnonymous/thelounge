@@ -97,6 +97,10 @@ export default <IrcEventHandler>function (irc, network) {
 
 			let target = data.target;
 
+			if (typeof target !== "string") {
+				return;
+			}
+
 			// If the message is targeted at us, use sender as target instead
 			if (target.toLowerCase() === irc.user.nick.toLowerCase()) {
 				target = data.nick;
@@ -117,8 +121,9 @@ export default <IrcEventHandler>function (irc, network) {
 			}
 
 			if (typeof chan === "undefined") {
-				// Send notices that are not targeted at us into the server window
-				if (data.type === MessageType.NOTICE) {
+				// Send notices that are not targeted at us into the server window,
+				// as well as messages once too many windows are open
+				if (data.type === MessageType.NOTICE || !network.canAddChannel()) {
 					showInActive = true;
 					chan = network.getLobby();
 				} else {
