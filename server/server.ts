@@ -325,6 +325,20 @@ export default async function (
 		process.on("SIGTERM", exitGracefully);
 		/* eslint-enable @typescript-eslint/no-misused-promises */
 
+		// Installed once startup is done, so a broken configuration still exits.
+		// From here on a throw comes from a single socket event, IRC line or
+		// request; exiting would drop every other user along with it.
+		process.on("uncaughtException", (err) => {
+			log.error(`Uncaught exception: ${err.stack ?? String(err)}`);
+		});
+		process.on("unhandledRejection", (reason) => {
+			log.error(
+				`Unhandled promise rejection: ${
+					reason instanceof Error ? reason.stack ?? reason.message : String(reason)
+				}`
+			);
+		});
+
 		// Clear storage folder after server starts successfully
 		if (Config.values.prefetchStorage) {
 			import("./plugins/storage")
@@ -357,12 +371,19 @@ function getClientIp(socket: Socket): string {
 	let ip = socket.handshake.address || "127.0.0.1";
 
 	if (Config.values.reverseProxy) {
-		const forwarded = String(socket.handshake.headers["x-forwarded-for"])
+		const forwarded = String(socket.handshake.headers["x-forwarded-for"] ?? "")
 			.split(/\s*,\s*/)
 			.filter(Boolean);
 
-		if (forwarded.length && net.isIP(forwarded[0])) {
-			ip = forwarded[0];
+		// Each proxy appends the address it received the request from, so only
+		// entries added by our own proxies can be trusted; anything to their left
+		// is whatever the client sent. A number counts the proxies in front of us.
+		const hops =
+			typeof Config.values.reverseProxy === "number" ? Config.values.reverseProxy : 1;
+		const candidate = forwarded[forwarded.length - hops];
+
+		if (candidate && net.isIP(candidate)) {
+			ip = candidate;
 		}
 	}
 
@@ -408,7 +429,11 @@ function addSecurityHeaders(_req: Request, res: Response, next: NextFunction) {
 		policies.push("img-src http: https: data:");
 	}
 
+	// Nothing should frame the client: a framed page can be used for clickjacking
+	policies.push("frame-ancestors 'none'");
+
 	res.setHeader("Content-Security-Policy", policies.join("; "));
+	res.setHeader("X-Frame-Options", "DENY");
 	res.setHeader("Referrer-Policy", "no-referrer");
 
 	return next();
@@ -476,7 +501,7 @@ function initializeClient(
 	});
 
 	socket.on("input", (data) => {
-		if (_.isPlainObject(data)) {
+		if (_.isPlainObject(data) && typeof data.text === "string") {
 			client.input(data);
 		}
 	});
@@ -650,7 +675,7 @@ function initializeClient(
 				const p1 = data.new_password;
 				const p2 = data.verify_password;
 
-				if (typeof p1 === "undefined" || p1 === "" || p1 !== p2) {
+				if (typeof p1 !== "string" || p1 === "" || p1 !== p2) {
 					socket.emit("change-password", {
 						error: "",
 						success: false,
@@ -659,7 +684,7 @@ function initializeClient(
 				}
 
 				Helper.password
-					.compare(old || "", client.config.password)
+					.compare(typeof old === "string" ? old : "", client.config.password)
 					.then((matching) => {
 						if (!matching) {
 							socket.emit("change-password", {
@@ -671,7 +696,30 @@ function initializeClient(
 
 						const hash = Helper.password.hash(p1);
 
+						// Changing the password is how people lock out a stolen session,
+						// so only the session doing the change survives it. Removed before
+						// saving so the same write persists both.
+						for (const sessionToken of Object.keys(client.config.sessions)) {
+							if (sessionToken !== token) {
+								delete client.config.sessions[sessionToken];
+							}
+						}
+
 						client.setPassword(hash, (success: boolean) => {
+							if (success) {
+								_.forEach(client.attachedClients, (attachedClient, socketId) => {
+									if (attachedClient.token === token) {
+										return;
+									}
+
+									const otherSocket = manager!.sockets
+										.of("/")
+										.sockets.get(socketId);
+									otherSocket?.emit("sign-out");
+									otherSocket?.disconnect();
+								});
+							}
+
 							socket.emit("change-password", {
 								success: success,
 								error: success ? undefined : "update_failed",
@@ -783,10 +831,11 @@ function initializeClient(
 			return;
 		}
 
-		client.mentions.splice(
-			client.mentions.findIndex((m) => m.msgId === msgId),
-			1
-		);
+		const index = client.mentions.findIndex((m) => m.msgId === msgId);
+
+		if (index !== -1) {
+			client.mentions.splice(index, 1);
+		}
 	});
 
 	socket.on("mentions:dismiss_all", () => {
@@ -922,10 +971,8 @@ function initializeClient(
 		// conversation surrounding it.
 		socket.on("msg:context", (data) => {
 			// Guard before touching the payload: socket.io calls listeners from
-			// process.nextTick with no try/catch and nothing here handles
-			// uncaughtException, so a null or scalar payload from any one client
-			// would throw out of the listener and take the process down for
-			// everyone.
+			// process.nextTick with no try/catch, so a null or scalar payload
+			// would throw out of the listener as an uncaught exception.
 			if (!_.isPlainObject(data)) {
 				return;
 			}
@@ -979,7 +1026,12 @@ function initializeClient(
 				});
 		});
 
-		socket.on("mute:change", ({target, setMutedTo}) => {
+		socket.on("mute:change", (data) => {
+			if (!_.isPlainObject(data)) {
+				return;
+			}
+
+			const {target, setMutedTo} = data;
 			const networkAndChan = client.find(target);
 
 			if (!networkAndChan) {
@@ -1031,10 +1083,11 @@ function initializeClient(
 				return;
 			}
 
+			// The socket may already be gone while its detach is still pending
 			const socketToRemove = manager!.sockets.of("/").sockets.get(socketId);
 
-			socketToRemove!.emit("sign-out");
-			socketToRemove!.disconnect();
+			socketToRemove?.emit("sign-out");
+			socketToRemove?.disconnect();
 		});
 
 		// Do not send updated session list if user simply logs out
@@ -1138,6 +1191,16 @@ function getClientConfiguration(): SharedConfiguration | LockedSharedConfigurati
 	return result;
 }
 
+// The password check is asynchronous, so without this a burst of auth:perform
+// frames on one socket would all be checked and could all succeed together.
+const pendingAuth = new WeakSet<Socket>();
+
+// Failed password checks per address. After a few free attempts each one has
+// to wait twice as long as the last before another is checked.
+const authFailures = new Map<string, {count: number; last: number}>();
+const AUTH_FREE_ATTEMPTS = 5;
+const AUTH_FORGET_AFTER = 15 * 60 * 1000;
+
 function performAuthentication(this: Socket, data: AuthPerformData) {
 	if (!_.isPlainObject(data)) {
 		return;
@@ -1225,7 +1288,7 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 		return;
 	}
 
-	if (typeof data.user !== "string") {
+	if (typeof data.user !== "string" || pendingAuth.has(socket)) {
 		return;
 	}
 
@@ -1266,7 +1329,7 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 	client = manager!.findClient(data.user);
 
 	// We have found an existing user and client has provided a token
-	if (client && "token" in data && data.token) {
+	if (client && "token" in data && typeof data.token === "string" && data.token) {
 		const providedToken = client.calculateTokenHash(data.token);
 
 		if (Object.prototype.hasOwnProperty.call(client.config.sessions, providedToken)) {
@@ -1277,16 +1340,70 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 		}
 	}
 
-	if (!("user" in data && "password" in data)) {
+	if (!("user" in data && "password" in data) || typeof data.password !== "string") {
 		log.warn("performAuthentication: callback data has no user or no password");
 		authCallback(false);
 		return;
 	}
 
+	const ip = getClientIp(socket);
+
+	if (authRetryDelay(ip) > 0) {
+		socket.emit("auth:failed");
+		return;
+	}
+
+	pendingAuth.add(socket);
+
 	Auth.initialize().then(() => {
 		// Perform password checking
-		Auth.auth(manager, client, data.user, data.password, authCallback);
+		Auth.auth(manager, client, data.user, data.password, (success: boolean) => {
+			if (success) {
+				authFailures.delete(ip);
+			} else {
+				pendingAuth.delete(socket);
+				recordAuthFailure(ip);
+			}
+
+			authCallback(success);
+		});
 	});
+}
+
+function authRetryDelay(ip: string) {
+	const entry = authFailures.get(ip);
+
+	if (!entry || entry.count < AUTH_FREE_ATTEMPTS) {
+		return 0;
+	}
+
+	const delay = Math.min(1000 * 2 ** (entry.count - AUTH_FREE_ATTEMPTS), AUTH_FORGET_AFTER);
+	return Math.max(0, entry.last + delay - Date.now());
+}
+
+function recordAuthFailure(ip: string) {
+	const now = Date.now();
+	const entry = authFailures.get(ip);
+
+	if (entry && now - entry.last < AUTH_FORGET_AFTER) {
+		entry.count++;
+		entry.last = now;
+		return;
+	}
+
+	if (authFailures.size >= 10000) {
+		for (const [key, value] of authFailures) {
+			if (now - value.last >= AUTH_FORGET_AFTER) {
+				authFailures.delete(key);
+			}
+		}
+
+		if (authFailures.size >= 10000) {
+			authFailures.delete(authFailures.keys().next().value!);
+		}
+	}
+
+	authFailures.set(ip, {count: 1, last: now});
 }
 
 function reverseDnsLookup(ip: string, callback: (hostname: string) => void) {

@@ -8,6 +8,11 @@ export default <IrcEventHandler>function (irc, network) {
 	const client = this;
 
 	irc.on("nick", function (data) {
+		// Without this the network nick and query names become undefined and get saved
+		if (typeof data.new_nick !== "string" || !data.new_nick) {
+			return;
+		}
+
 		const self = data.nick === irc.user.nick;
 
 		if (self) {

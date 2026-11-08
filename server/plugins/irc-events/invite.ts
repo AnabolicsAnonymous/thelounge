@@ -7,6 +7,10 @@ export default <IrcEventHandler>function (irc, network) {
 	const client = this;
 
 	irc.on("invite", function (data) {
+		if (typeof data.invited !== "string") {
+			return;
+		}
+
 		let chan = network.getChannel(data.channel);
 
 		if (typeof chan === "undefined") {

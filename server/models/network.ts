@@ -9,9 +9,20 @@ import Config, {WebIRC} from "../config";
 import STSPolicies from "../plugins/sts";
 import ClientCertificate, {ClientCertificateType} from "../plugins/clientCertificate";
 import Client from "../client";
+import log from "../log";
 import {MessageType} from "../../shared/types/msg";
 import {ChanType} from "../../shared/types/chan";
 import {SharedNetwork} from "../../shared/types/network";
+
+const MAX_CHANNELS = 1000;
+
+type RawMiddleware = (
+	command: string,
+	message: unknown,
+	rawLine: string,
+	client: unknown,
+	next: () => void
+) => void;
 
 type NetworkIrcOptions = {
 	host: string;
@@ -260,8 +271,13 @@ class Network {
 			);
 		};
 
-		if (!this.port) {
+		// net.connect throws synchronously on an out-of-range port
+		if (!(this.port >= 1 && this.port <= 65535)) {
 			this.port = this.tls ? 6697 : 6667;
+		}
+
+		if (!(this.proxyPort >= 1 && this.proxyPort <= 65535)) {
+			this.proxyPort = 1080;
 		}
 
 		if (!["", "plain", "external"].includes(this.sasl)) {
@@ -334,6 +350,23 @@ class Network {
 		}) as NetworkWithIrcFramework["irc"];
 
 		this.setIrcFrameworkOptions(client);
+
+		// Commands and events are dispatched synchronously from the socket's data
+		// handler, so a line irc-framework or an event handler cannot cope with
+		// would otherwise escape as an uncaught exception. Drop that line instead.
+		this.irc.use((_irc: unknown, rawMiddleware: {use: (fn: RawMiddleware) => void}) => {
+			rawMiddleware.use((command, _message, _rawLine, _client, next) => {
+				try {
+					next();
+				} catch (e: any) {
+					log.error(
+						`Dropped a ${String(command)} line from ${
+							this.host
+						} that could not be handled: ${e?.stack ?? String(e)}`
+					);
+				}
+			});
+		});
 
 		this.irc.requestCap([
 			"znc.in/self-message", // Legacy echo-message for ZNC
@@ -693,13 +726,24 @@ class Network {
 		return network;
 	}
 
-	getChannel(name: string) {
+	getChannel(name: string | undefined) {
+		// IRC events carry undefined here when the server omits the parameter
+		if (typeof name !== "string") {
+			return undefined;
+		}
+
 		name = name.toLowerCase();
 
 		return _.find(this.channels, function (that, i) {
 			// Skip network lobby (it's always unshifted into first position)
 			return i > 0 && that.name.toLowerCase() === name;
 		});
+	}
+
+	// For windows the server opens on its own (joins, private messages, whois
+	// and ban list replies), which a hostile server could otherwise open endlessly.
+	canAddChannel() {
+		return this.channels.length < MAX_CHANNELS;
 	}
 
 	monitor(target: string) {

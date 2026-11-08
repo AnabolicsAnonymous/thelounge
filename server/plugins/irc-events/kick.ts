@@ -8,13 +8,13 @@ export default <IrcEventHandler>function (irc, network) {
 	const client = this;
 
 	irc.on("kick", function (data) {
-		const chan = network.getChannel(data.channel!);
+		const chan = network.getChannel(data.channel);
 
-		if (typeof chan === "undefined") {
+		if (typeof chan === "undefined" || typeof data.kicked !== "string") {
 			return;
 		}
 
-		const user = chan.getUser(data.kicked!);
+		const user = chan.getUser(data.kicked);
 		const msg = new Msg({
 			type: MessageType.KICK,
 			time: data.time,
