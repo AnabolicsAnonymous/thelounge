@@ -2,7 +2,7 @@
  * Import a halloy client's local history into The Lounge's MariaDB store.
  *
  *   MARIADB_PASSWORD=secret ts-node scripts/import-halloy.ts --history <dir> \
- *     --users /config/users/Anabol.json --user Anabol \
+ *     --users ~/.thelounge/users/alice.json --user alice \
  *     --host 10.0.0.1 [--dry-run]
  *
  * Two things make this awkward, and both are handled here:
@@ -25,6 +25,7 @@ import fs from "fs";
 import path from "path";
 import zlib from "zlib";
 import crypto from "crypto";
+import {channelKey, ensureSchema} from "../server/plugins/messageStorage/mariadbSchema";
 
 type Args = Record<string, string | boolean>;
 
@@ -78,7 +79,14 @@ type HalloyMessage = {
 type FileContents = {
 	target: string;
 	isQuery: boolean;
-	messages: {time: number; nick: string; hostmask: string; text: string; type: string}[];
+	messages: {
+		time: number;
+		nick: string;
+		hostmask: string;
+		text: string;
+		type: string;
+		echo: boolean;
+	}[];
 };
 
 /**
@@ -272,10 +280,11 @@ function readHistoryFile(file: string): FileContents | null {
 			hostmask: user?.hostmask ?? "",
 			text: m.text,
 			type: isAction ? "action" : "message",
+			echo: m.is_echo === true,
 		});
 	}
 
-	return target ? {target: target.toLowerCase(), isQuery, messages} : null;
+	return target ? {target: channelKey(target), isQuery, messages} : null;
 }
 
 function normalise(text: string): string {
@@ -307,6 +316,25 @@ function human(n: number) {
 	return n.toLocaleString("en-US");
 }
 
+function bump(counts: Map<string, number>, key: string) {
+	counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+// Takes one occurrence of `id` within TOLERANCE_SEC of `sec`, nearest first.
+function claimNear(counts: Map<string, number>, sec: number, id: string) {
+	for (const d of [0, -1, 1, -2, 2].filter((x) => Math.abs(x) <= TOLERANCE_SEC)) {
+		const key = `${sec + d}|${id}`;
+		const n = counts.get(key) ?? 0;
+
+		if (n > 0) {
+			counts.set(key, n - 1);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 async function main() {
 	const userConfig = JSON.parse(fs.readFileSync(usersPath, "utf8")) as {
 		networks: {uuid: string; name: string; nick: string; channels?: {name: string}[]}[];
@@ -328,11 +356,17 @@ async function main() {
 		connectionLimit: 4,
 		bigIntAsNumber: true,
 		acquireTimeout: 120000,
+		// Otherwise a driver error quotes every bound value, i.e. message text.
+		logParam: false,
 	});
 
 	const conn = await pool.getConnection();
 
 	try {
+		if (!dryRun) {
+			await ensureSchema(conn, {fullText: true, log: (line) => console.log(line)});
+		}
+
 		// Which networks actually carry each channel, according to what is stored.
 		const owners = new Map<string, {uuid: string; name: string; nick: string}[]>();
 		const byUuid = new Map(userConfig.networks.map((n) => [n.uuid, n]));
@@ -347,15 +381,12 @@ async function main() {
 				continue;
 			}
 
-			// The channel column is utf8mb4_unicode_ci, so "#Foo" and "#foo" are one
-			// channel to MariaDB but two keys to a JS Map. A channel stored with any
-			// uppercase in it would otherwise look brand new and have its entire
-			// history imported a second time.
+			// Folded in case an older writer stored a channel with uppercase in it,
+			// which would otherwise look brand new and be imported a second time,
+			// and list one network twice.
 			const key = row.channel.toLowerCase();
 			const list = owners.get(key) ?? [];
 
-			// For the same reason the same network can come back twice here, which
-			// would fake an ambiguity that does not exist.
 			if (!list.some((c) => c.uuid === net.uuid)) {
 				list.push({uuid: net.uuid, name: net.name, nick: net.nick});
 			}
@@ -530,7 +561,14 @@ async function main() {
 			// is around 125k long, and nothing caps how big a history file gets.
 			const lo = contents.messages.reduce((a, m) => Math.min(a, m.time), Infinity);
 			const hi = contents.messages.reduce((a, m) => Math.max(a, m.time), -Infinity);
-			const seen = new Set<string>();
+			//
+			// Counted, and each stored row can account for one halloy message only:
+			// someone saying the same line twice is two messages.
+			const stored = new Map<string, number>();
+			// Messages already taken from this file, split by halloy's echo flag, so
+			// an echoed copy of one of our own lines collapses with its original
+			// while genuine repeats do not.
+			const fromFile = [new Map<string, number>(), new Map<string, number>()];
 
 			for (const row of (await conn.query(
 				"SELECT time, text, JSON_VALUE(msg, '$.from.nick') AS nick FROM messages " +
@@ -538,7 +576,10 @@ async function main() {
 					"AND time BETWEEN ? AND ? AND text IS NOT NULL",
 				[userName, network.uuid, contents.target, lo - 60000, hi + 60000]
 			)) as {time: number; text: string; nick: string | null}[]) {
-				seen.add(`${Math.floor(row.time / 1000)}|${identity(row.nick ?? "", row.text)}`);
+				bump(
+					stored,
+					`${Math.floor(row.time / 1000)}|${identity(row.nick ?? "", row.text)}`
+				);
 			}
 
 			const values: unknown[][] = [];
@@ -546,19 +587,18 @@ async function main() {
 			for (const m of contents.messages) {
 				const sec = Math.floor(m.time / 1000);
 				const id = identity(m.nick, m.text);
-				let found = false;
 
-				for (let d = -TOLERANCE_SEC; d <= TOLERANCE_SEC && !found; d++) {
-					found = seen.has(`${sec + d}|${id}`);
-				}
-
-				if (found) {
+				if (claimNear(fromFile[m.echo ? 0 : 1], sec, id)) {
 					duplicate++;
 					continue;
 				}
 
-				// Claim it, so duplicates inside the halloy file itself collapse too.
-				seen.add(`${sec}|${id}`);
+				bump(fromFile[m.echo ? 1 : 0], `${sec}|${id}`);
+
+				if (claimNear(stored, sec, id)) {
+					duplicate++;
+					continue;
+				}
 
 				const msg: Record<string, unknown> = {
 					from: {nick: m.nick, mode: ""},
@@ -640,15 +680,15 @@ async function main() {
 // validation and the run itself must not happen at import time.
 if (require.main === module) {
 	if (!historyDir || !usersPath || !userName) {
-		console.error("usage: --history <dir> --users <Anabol.json> --user <name>");
+		console.error("usage: --history <dir> --users <user.json> --user <name>");
 		console.error("       [--host H] [--port P] [--dbuser U] [--database D]");
 		console.error("       [--batch N] [--dry-run]");
 		console.error("       password comes from MARIADB_PASSWORD");
 		process.exit(1);
 	}
 
-	void main().catch((e) => {
-		console.error("IMPORT FAILED:", e);
+	void main().catch((e: any) => {
+		console.error("IMPORT FAILED:", e?.sqlMessage ?? e?.message ?? String(e));
 		process.exit(1);
 	});
 }

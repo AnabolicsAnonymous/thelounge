@@ -1,12 +1,20 @@
+import fs from "fs";
+import os from "os";
+import path from "path";
+import {spawn} from "child_process";
+import {DatabaseSync} from "node:sqlite";
 import {expect} from "chai";
-import {beforeAll, describe, it} from "vitest";
+import {afterAll, beforeAll, describe, it} from "vitest";
+import mariadb from "mariadb";
 
 import Config from "../../../server/config";
 import Msg from "../../../server/models/msg";
 import Network from "../../../server/models/network";
 import Chan from "../../../server/models/chan";
 import {MessageType} from "../../../shared/types/msg";
+import SqliteMessageStorage from "../../../server/plugins/messageStorage/sqlite";
 import MariaDbMessageStorage, {useFullText} from "../../../server/plugins/messageStorage/mariadb";
+import {channelKey} from "../../../server/plugins/messageStorage/mariadbSchema";
 
 // These tests need a live MariaDB. Point them at one with:
 //   THELOUNGE_TEST_MARIADB=1 (plus the usual host/user/... env vars below)
@@ -34,6 +42,118 @@ describe("useFullText", function () {
 		expect(useFullText("hi")).to.be.false;
 		expect(useFullText("a")).to.be.false;
 		expect(useFullText("")).to.be.false;
+	});
+});
+
+// Runs first: it rebuilds the tables in the version 1 layout and lets a fresh
+// storage upgrade them.
+describe.skipIf(!enabled)("MariaDB schema upgrade", function () {
+	const v1 = [
+		"DROP TABLE IF EXISTS messages",
+		"DROP TABLE IF EXISTS reactions",
+		"DROP TABLE IF EXISTS options",
+		`CREATE TABLE options (name VARCHAR(191) NOT NULL PRIMARY KEY, value TEXT NOT NULL)
+			ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE messages (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			user VARCHAR(191) NOT NULL, network CHAR(36) NOT NULL, channel VARCHAR(191) NOT NULL,
+			time BIGINT NOT NULL, type VARCHAR(32) NOT NULL, msg LONGTEXT NOT NULL,
+			msgid VARCHAR(191) NULL, text MEDIUMTEXT NULL,
+			KEY user_network_channel_time (user, network, channel, time),
+			KEY user_time (user, time), KEY user_type (user, type), KEY user_msgid (user, msgid),
+			FULLTEXT KEY text_ft (text)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE reactions (
+			user VARCHAR(64) NOT NULL, network CHAR(36) NOT NULL, channel VARCHAR(128) NOT NULL,
+			target VARCHAR(128) NOT NULL, nick VARCHAR(64) NOT NULL,
+			reaction VARCHAR(32) COLLATE utf8mb4_bin NOT NULL, time BIGINT NOT NULL,
+			PRIMARY KEY (user, network, channel, target, nick, reaction),
+			KEY user_network_channel_target (user, network, channel, target)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		"INSERT INTO options VALUES ('schema_version', '1')",
+	];
+	const net = "33333333-4444-5555-6666-777777777777";
+
+	it("upgrades a version 1 schema in place without losing rows", async function () {
+		const conn = await mariadb.createConnection(testConfig);
+
+		try {
+			for (const stmt of v1) {
+				await conn.query(stmt);
+			}
+
+			for (const [channel, text] of [
+				["#cafe", "plain"],
+				["#café", "accented"],
+				["#cafe ", "spaced"],
+			]) {
+				await conn.query(
+					"INSERT INTO messages (user, network, channel, time, type, msg, text) VALUES (?, ?, ?, 1, 'message', ?, ?)",
+					["upgrader", net, channel, JSON.stringify({text}), text]
+				);
+			}
+
+			await conn.query(
+				"INSERT INTO reactions VALUES ('upgrader', ?, '#cafe', 'm', 'bob', '+', 1)",
+				[net]
+			);
+
+			Config.values.mariadb = testConfig;
+			const s = new MariaDbMessageStorage("upgrader");
+			s.enable();
+			let id = 0;
+			const read = async (name: string) =>
+				(await s.getMessages({uuid: net} as Network, {name} as Chan, () => id++)).map(
+					(m) => m.text
+				);
+
+			try {
+				expect(await read("#cafe")).to.deep.equal(["plain"]);
+				expect(await read("#café")).to.deep.equal(["accented"]);
+				expect(await read("#cafe ")).to.deep.equal(["spaced"]);
+				const reactions = await s.getReactions(
+					{uuid: net} as Network,
+					{name: "#cafe"} as Chan,
+					["m"]
+				);
+				expect(reactions.get("m")).to.have.lengthOf(1);
+
+				// A delete then an insert straight after the rebuild must still be
+				// found by the full-text index.
+				await s.deleteChannel({uuid: net} as Network, {name: "#cafe "} as Chan);
+				await s.index(
+					{uuid: net} as Network,
+					{name: "#after"} as Chan,
+					new Msg({
+						type: MessageType.MESSAGE,
+						text: "written after upgrade",
+						time: new Date(9),
+					} as any)
+				);
+				const found = await s.search({
+					searchTerm: "upgrade",
+					networkUuid: net,
+					channelName: "",
+					offset: 0,
+				});
+				expect(found.results.map((m) => m.text)).to.deep.equal(["written after upgrade"]);
+			} finally {
+				await s.close();
+			}
+
+			const version = (await conn.query(
+				"SELECT value FROM options WHERE name = 'schema_version'"
+			)) as {value: string}[];
+			expect(version[0].value).to.equal("2");
+			const count = (await conn.query(
+				"SELECT COUNT(*) AS c FROM messages WHERE user = 'upgrader'"
+			)) as {c: bigint}[];
+			expect(Number(count[0].c)).to.equal(3);
+		} finally {
+			await conn.query("DELETE FROM messages WHERE user = 'upgrader'");
+			await conn.query("DELETE FROM reactions WHERE user = 'upgrader'");
+			await conn.end();
+		}
 	});
 });
 
@@ -212,4 +332,912 @@ describe.skipIf(!enabled)("MariaDbMessageStorage", function () {
 		await store.close();
 		expect(store.isEnabled).to.be.false;
 	});
+});
+
+describe.skipIf(!enabled)("MariaDbMessageStorage integrity", function () {
+	const network = {uuid: "22222222-3333-4444-5555-666666666666"} as Network;
+	let store: MariaDbMessageStorage;
+	let id = 0;
+	const nextID = () => id++;
+
+	function message(text: string, time: number, msgid?: string) {
+		return new Msg({
+			type: MessageType.MESSAGE,
+			text,
+			time: new Date(time),
+			from: {nick: "bob", mode: ""},
+			msgid,
+		} as any);
+	}
+
+	async function texts(s: MariaDbMessageStorage, name: string) {
+		return (await s.getMessages(network, {name} as Chan, nextID)).map((m) => m.text);
+	}
+
+	beforeAll(async function () {
+		Config.values.mariadb = testConfig;
+		store = new MariaDbMessageStorage("integrity");
+		store.enable();
+
+		for (const name of ["#café", "#cafe", "#cafe ", "#CAFE2"]) {
+			await store.deleteChannel(network, {name} as Chan);
+		}
+	});
+
+	afterAll(async function () {
+		await store.close();
+	});
+
+	it("keeps channels apart that differ only by accent or trailing space", async function () {
+		await store.index(network, {name: "#cafe"} as Chan, message("plain", 1));
+		await store.index(network, {name: "#café"} as Chan, message("accented", 2));
+		await store.index(network, {name: "#cafe "} as Chan, message("spaced", 3));
+
+		expect(await texts(store, "#cafe")).to.deep.equal(["plain"]);
+		expect(await texts(store, "#café")).to.deep.equal(["accented"]);
+		expect(await texts(store, "#cafe ")).to.deep.equal(["spaced"]);
+
+		await store.deleteChannel(network, {name: "#café"} as Chan);
+		expect(await texts(store, "#cafe")).to.deep.equal(["plain"]);
+		expect(await texts(store, "#cafe ")).to.deep.equal(["spaced"]);
+	});
+
+	it("still folds channel case, like the JS side", async function () {
+		await store.index(network, {name: "#CAFE2"} as Chan, message("upper", 4));
+		expect(await texts(store, "#cafe2")).to.deep.equal(["upper"]);
+		await store.deleteChannel(network, {name: "#cafe2"} as Chan);
+	});
+
+	it("keeps users apart whose names differ only by accent", async function () {
+		const other = new MariaDbMessageStorage("integrïty");
+		other.enable();
+
+		try {
+			await other.deleteChannel(network, {name: "#iso"} as Chan);
+			await other.index(network, {name: "#iso"} as Chan, message("theirs", 5));
+			expect(await texts(store, "#iso")).to.be.empty;
+		} finally {
+			await other.deleteChannel(network, {name: "#iso"} as Chan);
+			await other.close();
+		}
+	});
+
+	it("stores and reloads a channel whose name exceeds the column", async function () {
+		const long = {name: "#" + "a".repeat(250)} as Chan;
+		const longer = {name: "#" + "a".repeat(260)} as Chan;
+
+		try {
+			await store.index(network, long, message("long one", 6));
+			await store.index(network, longer, message("longer one", 7));
+			expect(await texts(store, long.name)).to.deep.equal(["long one"]);
+			expect(await texts(store, longer.name)).to.deep.equal(["longer one"]);
+		} finally {
+			await store.deleteChannel(network, long);
+			await store.deleteChannel(network, longer);
+		}
+	});
+
+	it("stores reactions in a 150-character channel", async function () {
+		const chan = {name: "#" + "b".repeat(150)} as Chan;
+
+		try {
+			await store.addReaction(network, chan, {
+				target: "m1",
+				reaction: "+",
+				nick: "x",
+				time: 1,
+			});
+			const got = await store.getReactions(network, chan, ["m1"]);
+			expect(got.get("m1")).to.have.lengthOf(1);
+		} finally {
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("caps reactions per message and per nick", async function () {
+		const chan = {name: "#caps"} as Chan;
+		await store.deleteChannel(network, chan);
+
+		try {
+			for (let i = 0; i < 80; i++) {
+				await store.addReaction(network, chan, {
+					target: "flood",
+					reaction: `r${i}`,
+					nick: `n${i % 40}`,
+					time: i,
+				});
+			}
+
+			for (let i = 0; i < 20; i++) {
+				await store.addReaction(network, chan, {
+					target: "solo",
+					reaction: `r${i}`,
+					nick: "spammer",
+					time: i,
+				});
+			}
+
+			const got = await store.getReactions(network, chan, ["flood", "solo"]);
+			expect(got.get("flood")).to.have.lengthOf(64);
+			expect(got.get("solo")).to.have.lengthOf(8);
+		} finally {
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("dedupes a reaction nick case-insensitively and removes it in any case", async function () {
+		const chan = {name: "#nickcase"} as Chan;
+		await store.deleteChannel(network, chan);
+
+		try {
+			await store.addReaction(network, chan, {
+				target: "m",
+				reaction: "+",
+				nick: "Bob",
+				time: 1,
+			});
+			await store.addReaction(network, chan, {
+				target: "m",
+				reaction: "+",
+				nick: "bob",
+				time: 2,
+			});
+			await store.addReaction(network, chan, {
+				target: "m",
+				reaction: "+",
+				nick: "Böb",
+				time: 3,
+			});
+			expect((await store.getReactions(network, chan, ["m"])).get("m")).to.have.lengthOf(2);
+
+			await store.removeReaction(network, chan, "m", "BOB", "+");
+			const left = (await store.getReactions(network, chan, ["m"])).get("m")!;
+			expect(left.map((r) => r.nick)).to.deep.equal(["Böb"]);
+		} finally {
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("finds a word prefix and short words in a network-wide search", async function () {
+		const chan = {name: "#search"} as Chan;
+		await store.deleteChannel(network, chan);
+
+		try {
+			await store.index(network, chan, message("the release notes are out", 10));
+			await store.index(network, chan, message("ok yes please", 11));
+
+			const search = async (searchTerm: string) =>
+				(
+					await store.search({
+						searchTerm,
+						networkUuid: network.uuid,
+						channelName: "",
+						offset: 0,
+					})
+				).results.map((m) => m.text);
+
+			expect(await search("relea")).to.deep.equal(["the release notes are out"]);
+			expect(await search("the release")).to.deep.equal(["the release notes are out"]);
+			expect(await search("ok yes")).to.deep.equal(["ok yes please"]);
+			expect(await search("notes are")).to.deep.equal(["the release notes are out"]);
+		} finally {
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("keeps storing messages while reads hold every read connection", async function () {
+		const chan = {name: "#busy"} as Chan;
+		await store.deleteChannel(network, chan);
+
+		const internals = store as any;
+		const readPool: mariadb.Pool = internals.pools?.read ?? internals.pool;
+		const held: mariadb.PoolConnection[] = [];
+		const stray: Promise<unknown>[] = [];
+
+		for (;;) {
+			const pending = readPool.getConnection();
+			const conn = await Promise.race([
+				pending,
+				new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+			]);
+
+			if (!conn) {
+				stray.push(pending.then((c) => c.release()).catch(() => undefined));
+				break;
+			}
+
+			held.push(conn);
+		}
+
+		try {
+			const stored = await Promise.race([
+				store.index(network, chan, message("still stored", 12)).then(() => true),
+				new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+			]);
+			expect(stored, "INSERT finished while reads were saturated").to.be.true;
+		} finally {
+			for (const conn of held) {
+				await conn.release();
+			}
+
+			await Promise.all(stray);
+			await store.deleteChannel(network, chan);
+		}
+	});
+});
+
+// sqlite -> MariaDB migration, run last: it starts from no tables.
+const dbConfig = {
+	host: process.env.MARIADB_HOST ?? "127.0.0.1",
+	port: Number(process.env.MARIADB_PORT ?? 3306),
+	user: process.env.MARIADB_USER ?? "thelounge",
+	password: process.env.MARIADB_PASSWORD ?? "lounge-test-pw",
+	database: process.env.MARIADB_DATABASE ?? "thelounge",
+};
+
+// The schema version stock The Lounge ships, and an older one without msgid.
+const STOCK_VERSION = 1784073600000;
+const PRE_MSGID_VERSION = 1703322560448;
+
+const entry = path.resolve("server", "index.ts");
+// A Lounge home holding config.js and logs/<user>.sqlite3, as the command expects.
+const home = path.join(os.tmpdir(), `lounge-migrate-${process.pid}`);
+const logs = path.join(home, "logs");
+const networks = [
+	"8f650427-79a2-4950-b8af-94088b61b37c",
+	"0e2a4d5c-1111-4b2b-9c3d-222222222222",
+	"7d1c9e0f-3333-4a4a-8b8b-444444444444",
+];
+const channels = [
+	"#Lounge",
+	"#日本語",
+	"#odd chan/\\%_'\"`;--",
+	"alice",
+	"#" + "x".repeat(200),
+	"##emoji🎉",
+];
+const types = Object.values(MessageType);
+
+type Run = {code: number | null; out: string};
+
+function run(args: string[]): Promise<Run> {
+	return start(args).done;
+}
+
+// Runs `thelounge storage migrate-mariadb [user] [options]` against `home`.
+// `--sqlite F --user U` places F where the command looks for U's history.
+function start(args: string[]) {
+	const at = args.indexOf("--sqlite");
+
+	if (at >= 0) {
+		const file = path.resolve(args[at + 1]);
+		const user = args[args.indexOf("--user") + 1];
+		const target = path.join(logs, `${user}.sqlite3`);
+
+		if (file !== target) {
+			for (const ext of ["", "-wal", "-shm"]) {
+				fs.rmSync(target + ext, {force: true});
+
+				if (fs.existsSync(file + ext)) {
+					fs.copyFileSync(file + ext, target + ext);
+				}
+			}
+		}
+
+		args = [
+			user,
+			...args
+				.filter((a, i) => i < at || i > args.indexOf("--user") + 1)
+				.filter((a, i, all) => !(a === "--user" || a === "--sqlite")),
+		];
+	}
+
+	const child = spawn(
+		process.execPath,
+		["--import", "tsx", entry, "storage", "migrate-mariadb", ...args],
+		{env: {...process.env, THELOUNGE_HOME: home}}
+	);
+	let out = "";
+	const done = new Promise<Run>((resolve) => {
+		const collect = (chunk: Buffer) => {
+			out += chunk.toString();
+		};
+
+		child.stdout.on("data", collect);
+		child.stderr.on("data", collect);
+		child.on("close", (code) => resolve({code, out}));
+	});
+
+	return {child, done};
+}
+
+function sampleMessage(n: number) {
+	const type = types[n % types.length];
+	const texts = [
+		`plain line ${n}`,
+		"emoji 😀🎉👍🏽 and ZWJ 👨‍👩‍👧",
+		"ünïcödé ÄÖÜ ß 中文 العربية",
+		"y".repeat(n % 97 === 0 ? 20000 : 300),
+		`quote " backslash \\ percent % underscore _ ${n}`,
+		"",
+	];
+
+	return new Msg({
+		type,
+		text: texts[n % texts.length],
+		// Three rows per millisecond: siblings must keep their order.
+		time: new Date(1700000000000 + Math.floor(n / 3)),
+		from: {nick: n % 5 === 0 ? "Bob" : "ålice", mode: n % 2 ? "@" : ""},
+		self: n % 7 === 0,
+		highlight: n % 11 === 0,
+		msgid: n % 4 === 0 ? `id-${n}` : undefined,
+		previews: [{link: "https://example.com", head: "dropped"}],
+	} as any);
+}
+
+async function writeStore(file: string, count: number, from = 0, keepOpen = false) {
+	const store = new SqliteMessageStorage("migrate");
+	store._enable(file);
+
+	for (let n = from; n < from + count; n++) {
+		await store.index(
+			{uuid: networks[n % networks.length]} as Network,
+			{name: channels[n % channels.length]} as Chan,
+			sampleMessage(n)
+		);
+	}
+
+	if (!keepOpen) {
+		await store.close();
+	}
+
+	return store;
+}
+
+function downgrade(file: string, version: number) {
+	const store = new SqliteMessageStorage("migrate");
+	store._enable(file);
+	store.downgrade_to(version);
+	store.database.close();
+}
+
+type Row = {
+	network: string;
+	channel: string;
+	time: number;
+	type: string;
+	msg: string;
+	msgid: string | null;
+};
+
+function sourceRows(file: string): Row[] {
+	const db = new DatabaseSync(file, {readOnly: true});
+	const hasMsgid = (db.prepare("PRAGMA table_info(messages)").all() as {name: string}[]).some(
+		(c) => c.name === "msgid"
+	);
+	const rows = db
+		.prepare(
+			`SELECT network, channel, time, type, msg, ${
+				hasMsgid ? "msgid" : "NULL AS msgid"
+			} FROM messages ORDER BY id`
+		)
+		.all() as Row[];
+	db.close();
+	return rows.map((r) => ({...r, channel: channelKey(r.channel)}));
+}
+
+describe.skipIf(!enabled)("migrate-sqlite-to-mariadb", function () {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lounge-migrate-src-"));
+	let conn: mariadb.Connection;
+
+	async function destRows(user: string): Promise<Row[]> {
+		return (await conn.query(
+			"SELECT network, channel, time, type, msg, msgid FROM messages WHERE user = ? ORDER BY id",
+			[user]
+		)) as Row[];
+	}
+
+	async function clear(user: string) {
+		await conn.query("DELETE FROM messages WHERE user = ?", [user]);
+		await conn.query("DELETE FROM reactions WHERE user = ?", [user]);
+		await conn.query("DELETE FROM options WHERE name = ?", [`migrate_sqlite_src_id:${user}`]);
+	}
+
+	beforeAll(async function () {
+		conn = await mariadb.createConnection({...dbConfig, bigIntAsNumber: true});
+		fs.mkdirSync(logs, {recursive: true});
+		fs.writeFileSync(
+			path.join(home, "config.js"),
+			`module.exports = ${JSON.stringify({
+				messageStorage: ["sqlite", "text"],
+				mariadb: dbConfig,
+			})};`
+		);
+		// Start from no tables at all, the way a new install does.
+		await conn.query("DROP TABLE IF EXISTS messages, reactions, options");
+	});
+
+	afterAll(async function () {
+		// The last suite in the file: leave the test database as it was found.
+		await conn.query("DROP TABLE IF EXISTS messages, reactions, options");
+		await conn.end();
+		fs.rmSync(dir, {recursive: true, force: true});
+		fs.rmSync(home, {recursive: true, force: true});
+	});
+
+	const stock = path.join(dir, "stock.sqlite3");
+	let expected: Row[];
+
+	it("prints usage", async function () {
+		const res = await run(["--help"]);
+		expect(res.code).to.equal(0);
+		expect(res.out).to.include("Usage:");
+		expect(res.out).to.include("--force");
+	});
+
+	it("copies a stock sqlite store one to one, and a re-run adds nothing", async function () {
+		await writeStore(stock, 3000);
+		downgrade(stock, STOCK_VERSION);
+		expected = sourceRows(stock);
+		expect(expected).to.have.lengthOf(3000);
+
+		const first = await run([
+			"--sqlite",
+			stock,
+			"--user",
+			"mig_full",
+			"--batch",
+			"500",
+			"--update-config",
+		]);
+		expect(first.code, first.out).to.equal(0);
+		expect(first.out).to.include("verified, all");
+		expect(fs.readFileSync(path.join(home, "config.js"), "utf8")).to.include(
+			'"messageStorage":["mariadb", "text"]'
+		);
+		expect(await destRows("mig_full")).to.deep.equal(expected);
+
+		const again = await run(["--sqlite", stock, "--user", "mig_full"]);
+		expect(again.code, again.out).to.equal(0);
+		expect(again.out).to.include("copied 0 messages");
+		expect(await destRows("mig_full")).to.deep.equal(expected);
+
+		const ft = (await conn.query(
+			"SELECT COUNT(*) AS c FROM information_schema.statistics WHERE table_schema = DATABASE() " +
+				"AND table_name = 'messages' AND index_type = 'FULLTEXT'"
+		)) as {c: number}[];
+		expect(Number(ft[0].c), "full-text index built at the end").to.be.greaterThan(0);
+	}, 120000);
+
+	it("serves the copied history exactly as sqlite did", async function () {
+		const sqlite = new SqliteMessageStorage("migrate");
+		sqlite._enable(stock);
+		Config.values.mariadb = {...dbConfig, connectionLimit: 4};
+		const maria = new MariaDbMessageStorage("mig_full");
+		maria.enable();
+
+		try {
+			for (const name of channels) {
+				for (const uuid of networks) {
+					const strip = (list: Msg[]) =>
+						list.map((m) => {
+							const copy: Record<string, unknown> = {...m};
+							delete copy.id;
+							delete copy.dbId;
+							return copy;
+						});
+					let id = 0;
+					const a = await sqlite.getMessages(
+						{uuid} as Network,
+						{name} as Chan,
+						() => id++
+					);
+					id = 0;
+					const b = await maria.getMessages(
+						{uuid} as Network,
+						{name} as Chan,
+						() => id++
+					);
+					expect(strip(b), `${uuid} ${name}`).to.deep.equal(strip(a));
+				}
+			}
+		} finally {
+			await sqlite.close();
+			await maria.close();
+		}
+	}, 120000);
+
+	it("resumes after being killed mid-copy with no duplicates and no loss", async function () {
+		let partial = 0;
+
+		// Killed as soon as the first batches are committed, like a crash or an
+		// out-of-memory kill. Retried with smaller batches if it finished first.
+		for (const batch of ["10", "5", "2"]) {
+			await clear("mig_kill");
+			const {child, done} = start([
+				"--sqlite",
+				stock,
+				"--user",
+				"mig_kill",
+				"--batch",
+				batch,
+			]);
+			let finished = false;
+			void done.then(() => (finished = true));
+
+			while (!finished) {
+				const [{c}] = (await conn.query(
+					"SELECT COUNT(*) AS c FROM messages WHERE user = 'mig_kill'"
+				)) as {c: number}[];
+
+				if (Number(c) > 0) {
+					child.kill("SIGKILL");
+					break;
+				}
+			}
+
+			await done;
+			partial = (await destRows("mig_kill")).length;
+
+			if (partial > 0 && partial < expected.length) {
+				break;
+			}
+		}
+
+		expect(partial, "rows committed before the kill").to.be.within(1, expected.length - 1);
+
+		const resumed = await run(["--sqlite", stock, "--user", "mig_kill", "--batch", "25"]);
+		expect(resumed.code, resumed.out).to.equal(0);
+		expect(resumed.out).to.include("resuming after source id");
+		expect(await destRows("mig_kill")).to.deep.equal(expected);
+	}, 300000);
+
+	it("copies a store from before msgid existed", async function () {
+		const file = path.join(dir, "old.sqlite3");
+		await writeStore(file, 300);
+		downgrade(file, PRE_MSGID_VERSION);
+		const rows = sourceRows(file);
+		expect(rows.every((r) => r.msgid === null)).to.be.true;
+
+		const res = await run(["--sqlite", file, "--user", "mig_old"]);
+		expect(res.code, res.out).to.equal(0);
+		expect(await destRows("mig_old")).to.deep.equal(rows);
+	}, 120000);
+
+	it("refuses a store too old to have row ids, and says how to upgrade it", async function () {
+		const file = path.join(dir, "ancient.sqlite3");
+		const db = new DatabaseSync(file);
+		db.exec(
+			"CREATE TABLE options (name TEXT, value TEXT, CONSTRAINT name_unique UNIQUE (name))"
+		);
+		db.exec(
+			"CREATE TABLE messages (network TEXT, channel TEXT, time INTEGER, type TEXT, msg TEXT)"
+		);
+		db.exec("INSERT INTO options VALUES ('schema_version', '1520239200')");
+		db.close();
+
+		const res = await run(["--sqlite", file, "--user", "mig_ancient"]);
+		expect(res.code).to.equal(1);
+		expect(res.out).to.include("Refused:");
+		expect(res.out).to.include("thelounge storage migrate");
+	}, 60000);
+
+	it("refuses a store from a schema version it does not know", async function () {
+		const file = path.join(dir, "future.sqlite3");
+		await writeStore(file, 5);
+		const db = new DatabaseSync(file);
+		db.exec("UPDATE options SET value = '9999999999999' WHERE name = 'schema_version'");
+		db.close();
+
+		const res = await run(["--sqlite", file, "--user", "mig_future"]);
+		expect(res.code).to.equal(1);
+		expect(res.out).to.include("does not know");
+	}, 60000);
+
+	it("refuses another file for a user already copied, unless forced", async function () {
+		const other = path.join(dir, "other.sqlite3");
+		await writeStore(other, 50, 5000);
+
+		const refused = await run(["--sqlite", other, "--user", "mig_old"]);
+		expect(refused.code).to.equal(1);
+		expect(refused.out).to.include("different sqlite file");
+
+		const forced = await run(["--sqlite", other, "--user", "mig_old", "--force"]);
+		expect(forced.code, forced.out).to.equal(0);
+		expect(await destRows("mig_old")).to.have.lengthOf(350);
+	}, 120000);
+
+	it("refuses to add to history it did not write, unless forced", async function () {
+		const file = path.join(dir, "empty-ish.sqlite3");
+		await writeStore(file, 10);
+		await conn.query(
+			"INSERT INTO messages (user, network, channel, time, type, msg) VALUES ('mig_empty', ?, '#x', 1, 'message', '{}')",
+			[networks[0]]
+		);
+
+		const refused = await run(["--sqlite", file, "--user", "mig_empty"]);
+		expect(refused.code).to.equal(1);
+		expect(refused.out).to.include("did not copy");
+
+		const forced = await run(["--sqlite", file, "--user", "mig_empty", "--force"]);
+		expect(forced.code, forced.out).to.equal(0);
+		expect(await destRows("mig_empty")).to.have.lengthOf(11);
+	}, 120000);
+
+	it("handles an empty store", async function () {
+		const file = path.join(dir, "empty.sqlite3");
+		await writeStore(file, 0);
+		downgrade(file, STOCK_VERSION);
+		await clear("mig_empty");
+
+		const res = await run(["--sqlite", file, "--user", "mig_empty"]);
+		expect(res.code, res.out).to.equal(0);
+		expect(res.out).to.include("copied 0 messages");
+		expect(await destRows("mig_empty")).to.be.empty;
+	}, 60000);
+
+	it("reads a store that a live server is still writing, then picks up the rest", async function () {
+		const file = path.join(logs, "mig_wal.sqlite3");
+		// Left open: the rows sit in the write-ahead log, not yet in the file.
+		const live = await writeStore(file, 400, 0, true);
+
+		try {
+			const first = await run(["--sqlite", file, "--user", "mig_wal"]);
+			expect(first.code, first.out).to.equal(0);
+			expect(await destRows("mig_wal")).to.have.lengthOf(400);
+
+			for (let n = 400; n < 450; n++) {
+				await live.index(
+					{uuid: networks[n % 3]} as Network,
+					{name: channels[n % channels.length]} as Chan,
+					sampleMessage(n)
+				);
+			}
+
+			const second = await run(["--sqlite", file, "--user", "mig_wal"]);
+			expect(second.code, second.out).to.equal(0);
+			expect(await destRows("mig_wal")).to.deep.equal(sourceRows(file));
+		} finally {
+			await live.close();
+		}
+	}, 120000);
+
+	it("salvages what it can read from a damaged file and reports the rest", async function () {
+		const file = path.join(dir, "bad.sqlite3");
+		fs.copyFileSync(stock, file);
+		const size = fs.statSync(file).size;
+		fs.truncateSync(file, Math.floor(size * 0.6));
+
+		const res = await run(["--sqlite", file, "--user", "mig_bad"]);
+		expect(res.code, res.out).to.equal(2);
+		expect(res.out).to.include("SKIPPED unreadable source rows");
+
+		const got = await destRows("mig_bad");
+		expect(got.length).to.be.greaterThan(0).and.lessThan(expected.length);
+
+		// Whatever came through is an in-order subsequence of the original.
+		let i = 0;
+
+		for (const row of got) {
+			while (i < expected.length && JSON.stringify(expected[i]) !== JSON.stringify(row)) {
+				i++;
+			}
+
+			expect(i, "row from the damaged file matches the original").to.be.lessThan(
+				expected.length
+			);
+			i++;
+		}
+	}, 120000);
+
+	it("copies the reactions of a store written by this fork", async function () {
+		const file = path.join(dir, "fork.sqlite3");
+		const store = await writeStore(file, 20, 0, true);
+		await store.addReaction({uuid: networks[0]} as Network, {name: "#Lounge"} as Chan, {
+			target: "id-0",
+			reaction: "👍",
+			nick: "Bob",
+			time: 5,
+		});
+		await store.close();
+
+		for (let pass = 0; pass < 2; pass++) {
+			const res = await run(["--sqlite", file, "--user", "mig_fork"]);
+			expect(res.code, res.out).to.equal(0);
+		}
+
+		const rows = (await conn.query(
+			"SELECT channel, target, nick, reaction FROM reactions WHERE user = 'mig_fork'"
+		)) as unknown[];
+		expect(rows).to.deep.equal([
+			{channel: "#lounge", target: "id-0", nick: "Bob", reaction: "👍"},
+		]);
+		expect(await destRows("mig_fork")).to.deep.equal(sourceRows(file));
+	}, 120000);
+});
+
+describe.skipIf(!enabled)("history importers", function () {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lounge-import-"));
+	const uuid = "5b5b5b5b-1111-4222-8333-944444444444";
+	const usersJson = path.join(dir, "importer.json");
+	const connArgs = [
+		"--host",
+		dbConfig.host,
+		"--port",
+		String(dbConfig.port),
+		"--dbuser",
+		dbConfig.user,
+		"--database",
+		dbConfig.database,
+	];
+	let conn: mariadb.Connection;
+
+	function script(name: string, args: string[]): Promise<Run> {
+		const child = spawn(
+			process.execPath,
+			["--import", "tsx", path.resolve("scripts", name), ...args, ...connArgs],
+			{env: {...process.env, MARIADB_PASSWORD: dbConfig.password}}
+		);
+		let out = "";
+		child.stdout.on("data", (d: Buffer) => (out += d.toString()));
+		child.stderr.on("data", (d: Buffer) => (out += d.toString()));
+		return new Promise((resolve) => child.on("close", (code) => resolve({code, out})));
+	}
+
+	async function count(channel: string, time?: number) {
+		const rows = (await conn.query(
+			"SELECT COUNT(*) AS c FROM messages WHERE user = 'importer' AND channel = ?" +
+				(time === undefined ? "" : " AND time = ?"),
+			time === undefined ? [channel] : [channel, time]
+		)) as {c: number}[];
+		return Number(rows[0].c);
+	}
+
+	async function reset() {
+		await conn.query("DELETE FROM messages WHERE user = 'importer'");
+		await conn.query("DELETE FROM options WHERE name LIKE 'import_soju_window:%'");
+	}
+
+	function sojuDb(file: string, rows: {time: string; text: string}[]) {
+		fs.rmSync(file, {force: true});
+		const db = new DatabaseSync(file);
+		db.exec("CREATE TABLE Network (id INTEGER PRIMARY KEY, name TEXT, addr TEXT, nick TEXT)");
+		db.exec(
+			"CREATE TABLE MessageTarget (id INTEGER PRIMARY KEY, network INTEGER, target TEXT)"
+		);
+		db.exec(
+			"CREATE TABLE Message (id INTEGER PRIMARY KEY, target INTEGER, raw TEXT, time TEXT)"
+		);
+		db.exec("INSERT INTO Network VALUES (1, 'test', 'ircs://irc.test:6697', 'me')");
+		db.exec("INSERT INTO MessageTarget VALUES (1, 1, '#chan')");
+		const insert = db.prepare("INSERT INTO Message (target, raw, time) VALUES (1, ?, ?)");
+
+		for (const r of rows) {
+			insert.run(`:bob!b@h PRIVMSG #chan :${r.text}`, r.time);
+		}
+
+		db.close();
+	}
+
+	const sojuArgs = (file: string) => [
+		"--soju",
+		file,
+		"--users",
+		usersJson,
+		"--user",
+		"importer",
+		"--history-end",
+		"2026-07-01T00:00:00Z",
+	];
+
+	beforeAll(async function () {
+		conn = await mariadb.createConnection({...dbConfig, bigIntAsNumber: true});
+		fs.writeFileSync(
+			usersJson,
+			JSON.stringify({networks: [{uuid, host: "irc.test", name: "test", nick: "me"}]})
+		);
+		// Tables as the server creates them.
+		Config.values.mariadb = {...dbConfig, connectionLimit: 4};
+		const s = new MariaDbMessageStorage("importer");
+		s.enable();
+		await s.deleteChannel({uuid} as Network, {name: "#chan"} as Chan);
+		await s.close();
+	});
+
+	afterAll(async function () {
+		await conn.query("DROP TABLE IF EXISTS messages, reactions, options");
+		await conn.end();
+		fs.rmSync(dir, {recursive: true, force: true});
+	});
+
+	it("import-soju brings in history older than what was migrated", async function () {
+		await reset();
+		const soju = path.join(dir, "older.db");
+		sojuDb(
+			soju,
+			Array.from({length: 100}, (_, i) => ({
+				time: new Date(Date.UTC(2020, 0, 1) + i * 86400000).toISOString(),
+				text: `old ${i}`,
+			}))
+		);
+		// One migrated row, newer than everything soju holds.
+		await conn.query(
+			"INSERT INTO messages (user, network, channel, time, type, msg) VALUES ('importer', ?, '#chan', ?, 'message', '{}')",
+			[uuid, Date.UTC(2026, 5, 30)]
+		);
+
+		const res = await script("import-soju.ts", sojuArgs(soju));
+		expect(res.code, res.out).to.equal(0);
+		expect(await count("#chan")).to.equal(101);
+
+		const again = await script("import-soju.ts", sojuArgs(soju));
+		expect(again.code, again.out).to.equal(0);
+		expect(await count("#chan")).to.equal(101);
+	}, 120000);
+
+	it("import-soju keeps every same-millisecond sibling across an interrupted run", async function () {
+		await reset();
+		const soju = path.join(dir, "siblings.db");
+		const t = "2024-03-01T12:00:00.000Z";
+		const group = Array.from({length: 30}, (_, i) => ({time: t, text: `join ${i}`}));
+		const later = Array.from({length: 10}, (_, i) => ({
+			time: new Date(Date.parse(t) + (i + 1) * 1000).toISOString(),
+			text: `later ${i}`,
+		}));
+
+		// The first run only got through part of the burst before it stopped.
+		sojuDb(soju, group.slice(0, 9));
+		expect((await script("import-soju.ts", sojuArgs(soju))).code).to.equal(0);
+
+		sojuDb(soju, [...group, ...later]);
+		const res = await script("import-soju.ts", sojuArgs(soju));
+		expect(res.code, res.out).to.equal(0);
+		expect(await count("#chan", Date.parse(t))).to.equal(30);
+		expect(await count("#chan")).to.equal(40);
+	}, 120000);
+
+	it("import-halloy keeps a line said twice in quick succession", async function () {
+		await reset();
+		// halloy files are matched to a network that already carries the channel.
+		await conn.query(
+			"INSERT INTO messages (user, network, channel, time, type, msg) VALUES ('importer', ?, '#chan', 1, 'message', '{}')",
+			[uuid]
+		);
+		const history = path.join(dir, "halloy");
+		fs.mkdirSync(history, {recursive: true});
+		const line = (ms: number) => ({
+			server_time: new Date(Date.UTC(2025, 0, 1, 12) + ms).toISOString(),
+			text: "+1",
+			target: {Channel: {channel: "#chan", source: {User: "alice!a@h"}}},
+		});
+		fs.writeFileSync(path.join(history, "one.json"), JSON.stringify([line(400), line(1900)]));
+		const args = ["--history", history, "--users", usersJson, "--user", "importer"];
+
+		const res = await script("import-halloy.ts", args);
+		expect(res.code, res.out).to.equal(0);
+		expect(await count("#chan")).to.equal(3);
+
+		const again = await script("import-halloy.ts", args);
+		expect(again.code, again.out).to.equal(0);
+		expect(await count("#chan")).to.equal(3);
+	}, 120000);
+
+	it("does not print message content when the database rejects a row", async function () {
+		await reset();
+		// Every row has to fit the narrowed column, so the table is emptied first.
+		await conn.query("DELETE FROM messages");
+		await conn.query("ALTER TABLE messages MODIFY msg VARCHAR(4) NOT NULL");
+		const soju = path.join(dir, "secret.db");
+		sojuDb(soju, [{time: "2024-01-01T00:00:00.000Z", text: "top secret words"}]);
+
+		try {
+			const res = await script("import-soju.ts", sojuArgs(soju));
+			expect(res.code).to.equal(1);
+			expect(res.out).to.include("IMPORT FAILED");
+			expect(res.out).to.not.include("top secret");
+			expect(res.out).to.not.include("parameters");
+		} finally {
+			await conn.query("ALTER TABLE messages MODIFY msg LONGTEXT NOT NULL");
+		}
+	}, 120000);
 });

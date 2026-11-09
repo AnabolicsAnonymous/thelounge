@@ -4,7 +4,7 @@
      can see them — without it `eslint .` fails with a parser error on every file
      in here. */
   "extends": "../tsconfig.base.json",
-  "include": ["./*.ts", "../shared/"],
+  "include": ["./*.ts", "../shared/", "../server/plugins/messageStorage/mariadbSchema.ts"],
   "compilerOptions": {
     "noEmit": true,
     "types": ["node"],

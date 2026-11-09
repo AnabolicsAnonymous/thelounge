@@ -46,7 +46,8 @@ module.exports = {
 	// ### `reverseProxy`
 	//
 	// When set to `true`, The Lounge is marked as served behind a reverse proxy
-	// and will honor the `X-Forwarded-For` header.
+	// and will honor the `X-Forwarded-For` header. If requests pass through
+	// more than one proxy, set it to the number of proxies instead.
 	//
 	// This value is set to `false` by default.
 	reverseProxy: false,

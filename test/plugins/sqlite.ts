@@ -566,6 +566,50 @@ describe("SQLite reactions", function () {
 		const byTarget = await store.getReactions(net, chan, []);
 		expect(byTarget.size).to.equal(0);
 	});
+
+	it("caps reactions per message and per nick", async function () {
+		for (let i = 0; i < 80; i++) {
+			await store.addReaction(net, chan, {
+				target: "flood",
+				reaction: `r${i}`,
+				nick: `n${i % 40}`,
+				time: i,
+			});
+		}
+
+		for (let i = 0; i < 20; i++) {
+			await store.addReaction(net, chan, {
+				target: "solo",
+				reaction: `r${i}`,
+				nick: "spammer",
+				time: i,
+			});
+		}
+
+		const byTarget = await store.getReactions(net, chan, ["flood", "solo"]);
+		expect(byTarget.get("flood")).to.have.lengthOf(64);
+		expect(byTarget.get("solo")).to.have.lengthOf(8);
+	});
+
+	it("keeps reactions whose msgid a surviving message still carries", async function () {
+		const old = new Date(Date.now() - 5 * 24 * 3600 * 1000);
+
+		await store.index(net, chan, new Msg({time: old, text: "old copy", msgid: "dup"} as any));
+		await store.index(
+			net,
+			chan,
+			new Msg({time: new Date(), text: "new copy", msgid: "dup"} as any)
+		);
+		await store.addReaction(net, chan, {target: "dup", reaction: "+", nick: "bob", time: 1});
+
+		const purge: DeletionRequest = {messageTypes: null, limit: -1, olderThanDays: 1};
+		expect(store.deleteMessages(purge)).to.equal(1);
+		expect((await store.getReactions(net, chan, ["dup"])).get("dup")).to.have.lengthOf(1);
+
+		purge.olderThanDays = -1;
+		expect(store.deleteMessages(purge)).to.equal(1);
+		expect((await store.getReactions(net, chan, ["dup"])).size).to.equal(0);
+	});
 });
 
 function dateAddDays(date: Date, days: number) {

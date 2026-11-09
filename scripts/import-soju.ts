@@ -3,21 +3,27 @@
  *
  *   MARIADB_PASSWORD=secret ts-node scripts/import-soju.ts \
  *     --soju /var/lib/soju/soju.db \
- *     --users /config/users/Anabol.json --user Anabol \
- *     --host 10.0.0.1 --history-end 2026-07-01T00:00:00Z [--dry-run]
+ *     --users ~/.thelounge/users/alice.json --user alice \
+ *     --host 127.0.0.1 --history-end 2026-07-01T00:00:00Z [--dry-run]
  *
  * Networks are matched between the two stores by hostname, so soju's numeric
  * network ids never leak in.
  *
- * Each channel resumes from the end of its migrated history (--history-end
- * bounds what counts as migrated), and anything already present above that point
- * is skipped by identity. That second step matters: an IRCd that replays recent
- * history on join leaves rows dated days back, so a plain high-water mark would
- * skip everything behind them.
+ * Per channel, the span between the oldest and newest migrated row (rows up to
+ * --history-end) is taken as already complete and skipped. Everything older or
+ * newer is imported unless an identical row is already there, so a re-run, or a
+ * run after an interruption, adds nothing twice.
  */
+import crypto from "node:crypto";
 import {DatabaseSync} from "node:sqlite";
 import mariadb from "mariadb";
 import fs from "fs";
+import {
+	channelKey,
+	ensureSchema,
+	fitsChars,
+	MSGID_MAX_CHARS,
+} from "../server/plugins/messageStorage/mariadbSchema";
 
 type Args = Record<string, string | boolean>;
 
@@ -46,7 +52,7 @@ const FLAG_ARGS = new Set(["dry-run"]);
 function usage(message: string): never {
 	console.error(message);
 	console.error("");
-	console.error("usage: --soju <db> --users <Anabol.json> --user <name>");
+	console.error("usage: --soju <db> --users <user.json> --user <name>");
 	console.error("       --history-end <iso>  newest timestamp belonging to the");
 	console.error("                            already-migrated history (required)");
 	console.error("       [--host H] [--port P] [--dbuser U] [--database D]");
@@ -458,6 +464,27 @@ function contentKey(time: number, nick: string, text: string) {
 	return `${time}|${nick.toLowerCase()}|${text}`;
 }
 
+// Counted rather than a set: two identical lines in one millisecond are two
+// messages, and the Nth soju copy is a duplicate only if the store already
+// holds N.
+function take(counts: Map<string, number>, key: string) {
+	const n = counts.get(key) ?? 0;
+
+	if (n > 0) {
+		counts.set(key, n - 1);
+	}
+
+	return n > 0;
+}
+
+// The span of a channel the migrated store already covers, recorded before
+// anything is imported into it, so an interrupted run cannot widen it over
+// rows it never wrote.
+function windowOption(user: string, network: string, channel: string) {
+	const hash = crypto.createHash("sha1").update(`${user}\n${network}\n${channel}`).digest("hex");
+	return `import_soju_window:${hash}`;
+}
+
 async function main() {
 	const userConfig = JSON.parse(fs.readFileSync(usersPath, "utf8")) as {
 		networks: {uuid: string; host: string; name: string; nick: string}[];
@@ -519,62 +546,83 @@ async function main() {
 		database: String(args.database ?? "thelounge"),
 		connectionLimit: 4,
 		bigIntAsNumber: true,
+		// Otherwise a driver error quotes every bound value, i.e. message text.
+		logParam: false,
 	});
 
 	const conn = await pool.getConnection();
 
 	try {
+		if (!dryRun) {
+			await ensureSchema(conn, {fullText: true, log: (line) => console.log(line)});
+		}
+
 		console.log(`\nmigrated history ends at ${new Date(historyEnd).toISOString()}`);
 
-		const resumeFrom = new Map<string, number>();
+		// The window [lo, hi] of a channel's migrated rows (time <= --history-end)
+		// is trusted as complete and skipped; everything outside it is imported
+		// unless an identical row is already there.
+		const coveredWindow = async (network: string, channel: string) => {
+			const name = windowOption(userName, network, channel);
+			const stored = (await conn.query("SELECT value FROM options WHERE name = ?", [
+				name,
+			])) as {value: string}[];
 
-		for (const row of (await conn.query(
-			"SELECT network, channel, MAX(time) AS newest FROM messages " +
-				"WHERE user = ? AND time <= ? GROUP BY network, channel",
-			[userName, historyEnd]
-		)) as {network: string; channel: string; newest: number}[]) {
-			resumeFrom.set(`${row.network} ${row.channel}`, row.newest);
-		}
-
-		console.log(`migrated history covers ${human(resumeFrom.size)} channels`);
-
-		// Everything already present above the resume point, so replayed and live
-		// messages are not imported twice. Both an msgid key and a content key are
-		// recorded for every row, because the two stores do not always agree on
-		// whether a message carried an msgid.
-		const seen = new Map<string, Set<string>>();
-		let seenTotal = 0;
-
-		for (const row of (await conn.query(
-			"SELECT network, channel, time, msgid, " +
-				"JSON_VALUE(msg, '$.from.nick') AS nick, JSON_VALUE(msg, '$.text') AS text " +
-				"FROM messages WHERE user = ? AND time > ?",
-			[userName, historyEnd]
-		)) as {
-			network: string;
-			channel: string;
-			time: number;
-			msgid: string | null;
-			nick: string | null;
-			text: string | null;
-		}[]) {
-			const key = `${row.network} ${row.channel}`;
-			let keys = seen.get(key);
-
-			if (!keys) {
-				keys = new Set<string>();
-				seen.set(key, keys);
+			if (stored.length > 0) {
+				return JSON.parse(stored[0].value) as [number, number] | null;
 			}
 
-			if (row.msgid) {
-				keys.add(msgidKey(row.time, row.msgid));
+			const [row] = (await conn.query(
+				"SELECT MIN(time) AS lo, MAX(time) AS hi FROM messages " +
+					"WHERE user = ? AND network = ? AND channel = ? AND time <= ?",
+				[userName, network, channel, historyEnd]
+			)) as {lo: number | null; hi: number | null}[];
+			const window: [number, number] | null =
+				row.lo === null || row.hi === null ? null : [row.lo, row.hi];
+
+			if (!dryRun) {
+				await conn.query("INSERT INTO options (name, value) VALUES (?, ?)", [
+					name,
+					JSON.stringify(window),
+				]);
 			}
 
-			keys.add(contentKey(row.time, row.nick ?? "", row.text ?? ""));
-			seenTotal++;
-		}
+			return window;
+		};
 
-		console.log(`${human(seenTotal)} newer messages already present will not be duplicated`);
+		// Rows already present outside the window, so replayed, live and
+		// previously imported messages are not written twice. Both an msgid key
+		// and a content key are recorded, because the stores do not always agree
+		// on whether a message carried an msgid.
+		const presentOutside = async (
+			network: string,
+			channel: string,
+			window: [number, number] | null
+		) => {
+			const counts = new Map<string, number>();
+			const bump = (key: string) => counts.set(key, (counts.get(key) ?? 0) + 1);
+
+			for (const row of (await conn.query(
+				"SELECT time, msgid, " +
+					"JSON_VALUE(msg, '$.from.nick') AS nick, JSON_VALUE(msg, '$.text') AS text " +
+					"FROM messages WHERE user = ? AND network = ? AND channel = ? " +
+					"AND (time < ? OR time > ?)",
+				[userName, network, channel, window?.[0] ?? 0, window?.[1] ?? -1]
+			)) as {
+				time: number;
+				msgid: string | null;
+				nick: string | null;
+				text: string | null;
+			}[]) {
+				if (row.msgid) {
+					bump(msgidKey(row.time, row.msgid));
+				}
+
+				bump(contentKey(row.time, row.nick ?? "", row.text ?? ""));
+			}
+
+			return counts;
+		};
 
 		const targets = soju.prepare("SELECT id, network, target FROM MessageTarget").all() as {
 			id: number;
@@ -604,6 +652,7 @@ async function main() {
 		let totalImported = 0;
 		let totalSkipped = 0;
 		let totalDuplicate = 0;
+		let totalCovered = 0;
 		const started = Date.now();
 
 		console.log("\n=== importing ===");
@@ -615,12 +664,13 @@ async function main() {
 				continue;
 			}
 
-			const channel = target.target.toLowerCase();
-			const key = `${net.uuid} ${channel}`;
-			const since = resumeFrom.get(key) ?? 0;
-			const alreadyHave = seen.get(key);
+			const channel = channelKey(target.target);
+			const window = await coveredWindow(net.uuid, channel);
+			const alreadyHave = await presentOutside(net.uuid, channel, window);
 
 			let added = 0;
+			let covered = 0;
+			let duplicate = 0;
 			const values: unknown[][] = [];
 
 			const flush = async () => {
@@ -646,7 +696,8 @@ async function main() {
 					continue;
 				}
 
-				if (time <= since) {
+				if (window && time >= window[0] && time <= window[1]) {
+					covered++;
 					continue;
 				}
 
@@ -658,16 +709,24 @@ async function main() {
 				}
 
 				const {type, text, msg} = toLoungeMessage(parsed, net.nick);
-				const msgid = parsed.tags.msgid || null;
+				let msgid: string | null = parsed.tags.msgid || null;
+				const content = contentKey(time, parsed.nick, text);
 
-				// Already logged by the running server, or replayed to it on join.
-				if (
-					alreadyHave &&
-					((msgid && alreadyHave.has(msgidKey(time, msgid))) ||
-						alreadyHave.has(contentKey(time, parsed.nick, text)))
-				) {
-					totalDuplicate++;
+				// Already logged by the running server, replayed to it on join, or
+				// written by an earlier run of this import.
+				if (msgid && take(alreadyHave, msgidKey(time, msgid))) {
+					take(alreadyHave, content);
+					duplicate++;
 					continue;
+				}
+
+				if (take(alreadyHave, content)) {
+					duplicate++;
+					continue;
+				}
+
+				if (msgid && !fitsChars(msgid, MSGID_MAX_CHARS)) {
+					msgid = null;
 				}
 
 				values.push([
@@ -690,24 +749,27 @@ async function main() {
 			// for the next channel to trip over.
 			await flush();
 
-			if (added === 0) {
-				continue;
-			}
-
 			console.log(
 				`  ${net.name}/${channel}`.padEnd(44) +
-					`+${human(added)}` +
-					(since ? `  (since ${new Date(since).toISOString().slice(0, 19)})` : "  (all)")
+					`+${human(added)}  (${human(covered)} inside the migrated span` +
+					(window
+						? ` ${new Date(window[0]).toISOString().slice(0, 19)}..${new Date(window[1])
+								.toISOString()
+								.slice(0, 19)}`
+						: "") +
+					`, ${human(duplicate)} already present)`
 			);
 
 			totalImported += added;
+			totalCovered += covered;
+			totalDuplicate += duplicate;
 		}
 
 		const secs = (Date.now() - started) / 1000;
 		console.log(
 			`\n${dryRun ? "WOULD IMPORT" : "imported"} ${human(totalImported)} messages ` +
-				`in ${secs.toFixed(0)}s (${human(totalDuplicate)} already present, ` +
-				`${human(totalSkipped)} unparseable)`
+				`in ${secs.toFixed(0)}s (${human(totalCovered)} inside the migrated span, ` +
+				`${human(totalDuplicate)} already present, ${human(totalSkipped)} unparseable)`
 		);
 
 		if (!dryRun) {
@@ -734,7 +796,7 @@ async function main() {
 	console.log("\nIMPORT DONE");
 }
 
-void main().catch((e) => {
-	console.error("IMPORT FAILED:", e);
+void main().catch((e: any) => {
+	console.error("IMPORT FAILED:", e?.sqlMessage ?? e?.message ?? String(e));
 	process.exit(1);
 });

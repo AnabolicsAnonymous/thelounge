@@ -11,6 +11,11 @@ import {MessageType, SharedMsg} from "../../shared/types/msg";
 import {ChanType, SpecialChanType, ChanState} from "../../shared/types/chan";
 import {SharedNetworkChan} from "../../shared/types/network";
 
+// Bounds what one message can accumulate, so a reaction flood from a peer
+// cannot grow memory, storage or the browser's render without limit.
+export const MAX_REACTIONS_PER_MESSAGE = 64;
+export const MAX_REACTIONS_PER_NICK_PER_MESSAGE = 8;
+
 export type ChanConfig = {
 	name: string;
 	key?: string;
@@ -270,9 +275,14 @@ class Chan {
 
 		for (const messageStorage of client.messageStorage) {
 			messageStorage.index(target.network, targetChannel, msg).catch((e: any) => {
-				// Never log the driver error object itself: a mariadb error embeds the
-				// failing statement and its bound parameters, i.e. the message text.
-				log.error(e.sqlMessage ?? e.message);
+				// The message is shown but will be missing from history. Never log
+				// the driver error object: it embeds the bound message text.
+				log.error(
+					`Failed to store a message in ${targetChannel.name} for ${client.name}, ` +
+						`it will be missing from history: ${
+							e?.sqlMessage ?? e?.message ?? String(e)
+						}`
+				);
 			});
 		}
 	}
@@ -351,29 +361,23 @@ class Chan {
 		}
 	}
 
-	// Keep the in-memory copy of a message in step with a reaction.
-	//
-	// Storing the reaction is not enough on its own: the stored copy is only read
-	// when the server first loads a channel's history, whereas a browser that
-	// reconnects is served this in-memory array. Without this a reaction would
-	// show up for whoever was watching and then vanish on their next reload.
-	applyReaction(target: string, nick: string, reaction: string, removed: boolean) {
+	// Keep the in-memory copy of a message in step with a reaction; a browser that
+	// reconnects is served this array, not storage. Returns false when the
+	// reaction was refused (unknown message, or over a cap) and must not be
+	// relayed or stored.
+	applyReaction(target: string, nick: string, reaction: string, removed: boolean): boolean {
 		const message = this.messages.find((m) => m.msgid === target);
 
 		if (!message) {
-			return;
+			return false;
 		}
 
 		if (!message.reactions) {
 			message.reactions = [];
 		}
 
-		// Folded, because both stores treat the nick of a reaction case-insensitively
-		// (sqlite COLLATE NOCASE, mariadb utf8mb4_unicode_ci) and keep the spelling
-		// they first saw. An exact compare here disagrees with the key the row is
-		// actually stored under: a nick that comes back from getReactions in a
-		// different case than the TAGMSG carries would be pushed a second time, so
-		// the chip counts one reaction twice and an unreact matches neither copy.
+		// Folded the same way storage dedupes the nick, so a nick that comes back
+		// in a different case is not counted twice.
 		const folded = nick.toLowerCase();
 		const index = message.reactions.findIndex(
 			(r) => r.nick.toLowerCase() === folded && r.reaction === reaction
@@ -384,13 +388,23 @@ class Chan {
 				message.reactions.splice(index, 1);
 			}
 
-			return;
+			return true;
 		}
 
-		// Reacting twice with the same emoji is one reaction, not two.
-		if (index === -1) {
-			message.reactions.push({target, reaction, nick, time: Date.now()});
+		if (index !== -1) {
+			return true;
 		}
+
+		if (
+			message.reactions.length >= MAX_REACTIONS_PER_MESSAGE ||
+			message.reactions.filter((r) => r.nick.toLowerCase() === folded).length >=
+				MAX_REACTIONS_PER_NICK_PER_MESSAGE
+		) {
+			return false;
+		}
+
+		message.reactions.push({target, reaction, nick, time: Date.now()});
+		return true;
 	}
 
 	isLoggable() {

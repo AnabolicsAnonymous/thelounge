@@ -5,7 +5,11 @@ import path from "path";
 import {mkdirSync} from "fs";
 import Config from "../../config";
 import Msg, {Message} from "../../models/msg";
-import Chan, {Channel} from "../../models/chan";
+import Chan, {
+	Channel,
+	MAX_REACTIONS_PER_MESSAGE,
+	MAX_REACTIONS_PER_NICK_PER_MESSAGE,
+} from "../../models/chan";
 import Helper from "../../helper";
 import type {SearchableMessageStorage, DeletionRequest, MessageAnchor} from "./types";
 import type {Reaction} from "../../../shared/types/reaction";
@@ -19,9 +23,7 @@ export const currentSchemaVersion = 1785542400000; // use `new Date().getTime()`
 
 // The full-text index stores a `loc` token alongside the message text so a
 // search can be narrowed to a network or channel *inside* FTS5, rather than
-// matching globally and letting the query planner filter afterwards. Measured on
-// an 18M-row store, searching one channel took 303 seconds the second way and
-// 0.2 seconds this way.
+// matching globally and letting the query planner filter afterwards.
 //
 // hex() is what makes it a single token: channel names contain '#', '-' and
 // other characters that unicode61 would split on, and hex output never does.
@@ -112,8 +114,7 @@ const ftsSchemaV1 = [ftsTable, ...ftsTriggersV1];
 // nick is NOCASE so that reacting as `bob` and then again after /nick BOB is one
 // reaction, not two: the UI decides what is yours by comparing nicks, sends an
 // add when it does not recognise itself, and a BINARY key would let that add
-// succeed. The mariadb table is utf8mb4_unicode_ci and has always behaved this
-// way; NOCASE folds only ASCII, which is all RFC 1459 nicks can contain anyway.
+// succeed. NOCASE folds only ASCII, which is all RFC 1459 nicks can contain.
 // The stored spelling is left alone so the reaction tooltip still shows the nick
 // as it was typed.
 const reactionsSchema = [
@@ -992,8 +993,7 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 		const selectCols = "SELECT id, msg, type, time, msgid FROM messages";
 
 		// Row-value comparison rather than `time < ? OR (time = ? AND id <= ?)`:
-		// the OR form cannot drive an index seek, and measured 701 ms against the
-		// 8 ms this takes on the same data.
+		// the OR form cannot drive an index seek.
 		//
 		// Walk backwards from the anchor (inclusive) so the anchor is always
 		// present even when `before` is 0.
@@ -1019,23 +1019,34 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 			return;
 		}
 
-		// Reacting twice with the same emoji is idempotent, not a second reaction —
-		// including across a /nick that only changed case, which the NOCASE key
-		// folds. The nick is stored exactly as it arrived rather than lowercased
-		// here: the client decides which reactions are yours by comparing the nick
-		// it is running under against this string, and a folded copy would never
-		// match a nick with a capital in it.
+		// Idempotent, including across a case-only /nick (the key is NOCASE), and
+		// refused once the message is at either reaction cap. The nick is stored as
+		// it arrived: the client compares it against its own nick.
+		const chanName = channel.name.toLowerCase();
 		this.stmt(
 			`INSERT INTO reactions (network, channel, target, nick, reaction, time)
-			VALUES (?, ?, ?, ?, ?, ?)
+			SELECT ?, ?, ?, ?, ?, ?
+			WHERE (SELECT COUNT(*) FROM reactions
+					WHERE network = ? AND channel = ? AND target = ?) < ?
+				AND (SELECT COUNT(*) FROM reactions
+					WHERE network = ? AND channel = ? AND target = ? AND nick = ?) < ?
 			ON CONFLICT DO NOTHING`
 		).run(
 			network.uuid,
-			channel.name.toLowerCase(),
+			chanName,
 			reaction.target,
 			reaction.nick,
 			reaction.reaction,
-			reaction.time
+			reaction.time,
+			network.uuid,
+			chanName,
+			reaction.target,
+			MAX_REACTIONS_PER_MESSAGE,
+			network.uuid,
+			chanName,
+			reaction.target,
+			reaction.nick,
+			MAX_REACTIONS_PER_NICK_PER_MESSAGE
 		);
 	}
 
@@ -1086,15 +1097,25 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 			const batch = unique.slice(i, i + reactionBatchSize);
 
 			// One statement per distinct batch size would blow the statement cache,
-			// so this one is prepared directly rather than through stmt().
+			// so this one is prepared directly rather than through stmt(). Capped
+			// per message so rows stored before the cap cannot ship unbounded.
 			const placeholders = new Array(batch.length).fill("?").join(",");
 			const rows = this.database
 				.prepare(
-					`SELECT target, nick, reaction, time FROM reactions
-					WHERE network = ? AND channel = ? AND target IN (${placeholders})
+					`SELECT target, nick, reaction, time FROM (
+						SELECT target, nick, reaction, time,
+							ROW_NUMBER() OVER (PARTITION BY target ORDER BY time, nick, reaction) AS n
+						FROM reactions
+						WHERE network = ? AND channel = ? AND target IN (${placeholders})
+					) WHERE n <= ?
 					ORDER BY time ASC`
 				)
-				.all(network.uuid, channel.name.toLowerCase(), ...batch) as Reaction[];
+				.all(
+					network.uuid,
+					channel.name.toLowerCase(),
+					...batch,
+					MAX_REACTIONS_PER_MESSAGE
+				) as Reaction[];
 
 			for (const row of rows) {
 				const list = byTarget.get(row.target) ?? [];
@@ -1174,12 +1195,18 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 				params.push(row.network, row.channel, row.msgid);
 			}
 
-			// Matched on the whole (network, channel, target) prefix of the primary
-			// key, not on msgid alone: a msgid is only unique within its own network,
-			// and one deletion pass spans every channel of every network.
+			// Matched on the whole (network, channel, target) prefix of the key, and
+			// only once no message still carries that msgid: msgids are not unique,
+			// so the deleted row may have had a surviving copy.
 			this.database
 				.prepare(
-					`DELETE FROM reactions WHERE (network, channel, target) IN (VALUES ${tuples})`
+					`DELETE FROM reactions WHERE (network, channel, target) IN (VALUES ${tuples})
+					AND NOT EXISTS (
+						SELECT 1 FROM messages m
+						WHERE m.network = reactions.network
+							AND m.channel = reactions.channel
+							AND m.msgid = reactions.target
+					)`
 				)
 				.run(...params);
 		}
