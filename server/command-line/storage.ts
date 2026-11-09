@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import log from "../log";
 import {Command} from "commander";
 import ClientManager from "../clientManager";
@@ -5,10 +7,39 @@ import Utils from "./utils";
 import Config from "../config";
 import SqliteMessageStorage from "../plugins/messageStorage/sqlite";
 import {StorageCleaner} from "../storageCleaner";
+import {
+	migrateSqliteToMariaDb,
+	MigrationJob,
+	MigrationRefused,
+} from "../plugins/messageStorage/migrateToMariadb";
 
 const program = new Command("storage").description(
 	"various utilities related to the message storage"
 );
+
+program
+	.command("migrate-mariadb")
+	.argument("[user]", "copy this user only, all users if not provided")
+	.description("Copy sqlite message history into the MariaDB database set up in config.js")
+	.option("--force", "copy even if MariaDB already holds history for the user from elsewhere")
+	.option("--batch <rows>", "rows copied per transaction", "5000")
+	.option("--update-config", "when done, switch messageStorage in config.js to mariadb")
+	.on("--help", Utils.extraHelp)
+	.action(function (user: string | undefined, options: Record<string, any>) {
+		runMariaDbMigration(user, options).then(
+			(code) => {
+				process.exitCode = code;
+			},
+			(err: any) => {
+				log.error(
+					err instanceof MigrationRefused
+						? `Refused: ${err.message}`
+						: `Failed: ${err?.sqlMessage ?? err?.message ?? String(err)}`
+				);
+				process.exitCode = 1;
+			}
+		);
+	});
 
 program
 	.command("migrate")
@@ -137,8 +168,122 @@ async function cleanUser(manager: ClientManager, user: string) {
 		sqlite.vacuum();
 	}
 
-	void sqlite.close();
+	await sqlite.close();
 	log.info(`cleaning messages for ${user} has been successful`);
+}
+
+// Exit status: 0 done, 1 failed or refused, 2 done but unreadable rows were
+// skipped (listed in the output), 130 interrupted.
+async function runMariaDbMigration(user: string | undefined, options: Record<string, any>) {
+	const batch = Number(options.batch);
+
+	if (!Number.isInteger(batch) || batch < 1) {
+		throw new Error("--batch must be a positive integer");
+	}
+
+	const logs = Config.getUserLogsPath();
+	const all: MigrationJob[] = fs.existsSync(logs)
+		? fs
+				.readdirSync(logs)
+				.filter((f) => f.endsWith(".sqlite3"))
+				.map((f) => ({user: f.slice(0, -".sqlite3".length), sqlite: path.join(logs, f)}))
+		: [];
+	const jobs = user ? all.filter((j) => j.user === user) : all;
+
+	if (jobs.length === 0) {
+		throw new Error(
+			user
+				? `no sqlite history for user '${user}' in ${logs}`
+				: `no sqlite history in ${logs}`
+		);
+	}
+
+	log.info(
+		"This only reads the sqlite files, so The Lounge may keep running on sqlite meanwhile. " +
+			"Anything it logs after a user is copied is not included: for a complete move, stop " +
+			"The Lounge and run this again (it only copies what is new), then switch the config."
+	);
+
+	let stop = false;
+
+	const onSignal = () => {
+		if (stop) {
+			process.exit(130);
+		}
+
+		stop = true;
+		log.warn("Stopping after the current batch. Run the same command again to continue.");
+	};
+
+	process.on("SIGINT", onSignal);
+	process.on("SIGTERM", onSignal);
+
+	const cfg = Config.values.mariadb;
+	const result = await migrateSqliteToMariaDb(jobs, {
+		connection: {
+			host: cfg.host,
+			port: cfg.port,
+			user: cfg.user,
+			password: cfg.password,
+			database: cfg.database,
+			ssl: cfg.ssl,
+		},
+		batch,
+		force: Boolean(options.force),
+		say: (line) => log.info(line),
+		stopRequested: () => stop,
+	});
+
+	process.off("SIGINT", onSignal);
+	process.off("SIGTERM", onSignal);
+
+	if (result === "stopped") {
+		log.warn("Interrupted. Run the same command again to continue where it stopped.");
+		return 130;
+	}
+
+	if (result === "skipped") {
+		log.warn("Done, but some unreadable rows were skipped (listed above).");
+	}
+
+	switchConfig(Boolean(options.updateConfig));
+	return result === "skipped" ? 2 : 0;
+}
+
+function switchConfig(update: boolean) {
+	const wanted = Config.values.messageStorage.map((s) => (s === "sqlite" ? "mariadb" : s));
+
+	if (!wanted.includes("mariadb")) {
+		wanted.unshift("mariadb");
+	}
+
+	if (Config.values.messageStorage.includes("mariadb")) {
+		log.info("Done. config.js already uses mariadb.");
+		return;
+	}
+
+	const list = JSON.stringify(wanted).replace(/,/g, ", ");
+	const line = `messageStorage: ${list},`;
+	const file = Config.getConfigPath();
+	// The key may be bare or quoted; only the array after it is replaced.
+	const pattern = /((["']?)messageStorage\2\s*:\s*)\[[^\]]*\]/;
+
+	if (update && fs.existsSync(file)) {
+		const text = fs.readFileSync(file, "utf8");
+
+		if (pattern.test(text)) {
+			fs.writeFileSync(file, text.replace(pattern, `$1${list}`));
+			log.info(`Done. config.js now says: ${line} Restart The Lounge to use MariaDB.`);
+			return;
+		}
+
+		log.warn(`Could not find messageStorage in ${file} to change it.`);
+	}
+
+	log.info(
+		`Done. To use MariaDB, set this in ${file} (or re-run with --update-config) ` +
+			`and restart The Lounge:\n    ${line}`
+	);
 }
 
 export default program;

@@ -2,58 +2,60 @@ import mariadb from "mariadb";
 
 import Config from "../../config";
 
-// A MariaDbMessageStorage is constructed per user (ClientManager.loadUsers ->
-// Client), but the pool must not be. mariadb's `minimumIdle` defaults to
-// `connectionLimit` and _managePoolSize runs from the pool constructor, so a
-// per-user pool permanently HOLDS connectionLimit connections whether that user
-// is active or not: 16 users at the default 10 is 160 sockets against a server
-// whose default max_connections is 151, and the 17th user simply cannot connect.
+// One process-wide pair of pools rather than one per user: mariadb's
+// `minimumIdle` defaults to `connectionLimit`, so per-user pools would hold
+// users x connectionLimit sockets open. Every query carries `user` anyway.
 //
-// Every query already carries `user` as a column, so a single process-wide pool
-// serves all of them. It is reference counted because close() is per storage and
-// the last one out has to be the one that ends the pool.
-let pool: mariadb.Pool | undefined;
+// Writes get their own pool so that no amount of searching or history loading
+// can make a message INSERT queue behind reads. Reference counted because
+// close() is per storage and the last one out ends the pools.
+export type Pools = {read: mariadb.Pool; write: mariadb.Pool};
+
+let pools: Pools | undefined;
 let refCount = 0;
 let setupPromise: Promise<void> | undefined;
 
-export function acquirePool(): mariadb.Pool {
-	if (!pool) {
-		const cfg = Config.values.mariadb;
+function createPool(connectionLimit: number, acquireTimeout: number) {
+	const cfg = Config.values.mariadb;
 
-		pool = mariadb.createPool({
-			host: cfg.host,
-			port: cfg.port,
-			user: cfg.user,
-			password: cfg.password,
-			database: cfg.database,
-			connectionLimit: cfg.connectionLimit,
-			ssl: cfg.ssl,
-			// `time` is BIGINT and would otherwise come back as a BigInt, which
-			// does not survive the arithmetic the rest of the codebase does on it.
-			bigIntAsNumber: true,
-			// Keeps INSERT round trips down without giving up placeholders.
-			prepareCacheLength: 256,
-			// A failed index() is a message that never reaches the log, so wait out
-			// a stalled server rather than giving up after the 10s default. Schema
-			// changes on a large table hold a metadata lock for minutes.
-			acquireTimeout: 120000,
-			// The driver defaults this to true and then builds SqlError.message as
-			// the statement PLUS every bound value, so any driver error would put
-			// private message text, nicks and search terms into stderr and
-			// `docker logs`.
-			logParam: false,
-		});
+	return mariadb.createPool({
+		host: cfg.host,
+		port: cfg.port,
+		user: cfg.user,
+		password: cfg.password,
+		database: cfg.database,
+		connectionLimit,
+		ssl: cfg.ssl,
+		// `time` is BIGINT; a BigInt does not survive the arithmetic done on it.
+		bigIntAsNumber: true,
+		prepareCacheLength: 256,
+		acquireTimeout,
+		// Otherwise SqlError.message carries every bound value, i.e. message text.
+		logParam: false,
+	});
+}
+
+export function acquirePools(): Pools {
+	if (!pools) {
+		const limit = Math.max(2, Config.values.mariadb.connectionLimit);
+		const writers = Math.max(1, Math.floor(limit / 2));
+
+		pools = {
+			// A failed write is a lost message, so wait out a stalled server.
+			write: createPool(writers, 120000),
+			// A read nobody is waiting for any more is worth less than a free slot.
+			read: createPool(limit - writers, 30000),
+		};
 	}
 
 	refCount++;
 
-	return pool;
+	return pools;
 }
 
-// Ends the pool once the last storage using it has closed. Errors are the
-// caller's to swallow; teardown must not be able to keep the process up.
-export async function releasePool(): Promise<void> {
-	if (!pool) {
+// Errors are the caller's to swallow; teardown must not keep the process up.
+export async function releasePools(): Promise<void> {
+	if (!pools) {
 		return;
 	}
 
@@ -63,19 +65,14 @@ export async function releasePool(): Promise<void> {
 		return;
 	}
 
-	const ending = pool;
-	pool = undefined;
-	// Dropped with the pool so a later acquire (the test suite does this) gets a
-	// schema check against its own connection rather than a stale promise.
+	const ending = pools;
+	pools = undefined;
 	setupPromise = undefined;
 
-	await ending.end();
+	await Promise.all([ending.read.end(), ending.write.end()]);
 }
 
-// The schema and the schema_version row are global, not per user, so the DDL has
-// to run once per process. It used to run once per user, which meant every boot
-// replayed the whole DDL array and rewrote the same options row N times, each
-// behind the 120s acquireTimeout.
+// The schema is global, so it is set up once per process, not once per user.
 export function setupOnce(run: () => Promise<void>): Promise<void> {
 	if (!setupPromise) {
 		setupPromise = run();

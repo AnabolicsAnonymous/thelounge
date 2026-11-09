@@ -9,8 +9,8 @@
 --   2. is the FULLTEXT index still there, and does it matter any more?
 --   3. how many rows carry a full hostmask where a nick belongs?
 
-SET @u    := 'Anabol';   -- The Lounge username (the `user` column)
-SET @chan := '#ulcx';    -- lowercase; the column is utf8mb4_unicode_ci so case does not matter
+SET @u    := 'alice';    -- The Lounge username (the `user` column)
+SET @chan := '#lounge';  -- lowercase, as stored; the column compares exactly
 
 
 -- ===========================================================================
@@ -33,22 +33,19 @@ WHERE  table_schema = DATABASE() AND table_name = 'messages';
 
 
 -- ===========================================================================
--- 1. Which indexes exist. text_ft is the FULLTEXT index the migration drops
---    for the duration of the load and only restores at the very end.
+-- 1. Which indexes exist. text_ft is the FULLTEXT index network-wide search
+--    uses; `storage migrate-mariadb` builds it once at the end of a copy.
 -- ===========================================================================
 SELECT index_name, seq_in_index, column_name, index_type
 FROM   information_schema.statistics
 WHERE  table_schema = DATABASE() AND table_name = 'messages'
 ORDER  BY index_name, seq_in_index;
--- No FULLTEXT row => the migration was interrupted between its DROP and its
--- rebuild. Channel-scoped search no longer needs it, but until this fork's
--- changes are deployed every search errors and silently returns "no results".
+-- No FULLTEXT row => network-wide search falls back to a scan.
 -- Recovery:  ALTER TABLE messages ADD FULLTEXT KEY text_ft (text);
 
 
 -- ===========================================================================
--- 2. Is history missing, or is search just capped at 100 rows?
---    This is THE question behind "search cuts off at June".
+-- 2. Is history missing, or is search just capped at 100 rows per page?
 -- ===========================================================================
 SET @net := (SELECT network FROM messages
              WHERE user = @u AND channel = @chan
@@ -70,17 +67,12 @@ ORDER  BY ym;
 --
 -- READ IT LIKE THIS:
 --   rows_all present in every month back to the start of the channel
---     => nothing was lost. The June boundary is the 100-result cap, and the
---        keyset paging in this fork fixes it.
+--     => nothing was lost; search pages back 100 results at a time.
 --   rows_all drops to zero for everything OLDER than some date
---     => the --resume cursor bug skipped that span. It used a row COUNT as a
---        position into the source, so it skips the OLDEST rows first.
---        Re-run the migration for that user against the source sqlite file.
+--     => that span was never copied. Re-run `thelounge storage migrate-mariadb`
+--        (or the importer that should have written it).
 --   text_missing large in older months while rows_all is healthy
 --     => those rows exist in scrollback but are invisible to search.
---   action_rows non-zero
---     => those /me lines were unfindable before this fork widened the type
---        filter to ('message','action','notice').
 
 
 -- ===========================================================================
@@ -119,20 +111,19 @@ FROM   messages
 WHERE  user = @u AND JSON_VALUE(msg, '$.from.nick') REGEXP '[!@ ]'
 GROUP  BY type, no_msgid, no_hostmask
 ORDER  BY n DESC;
--- Repair with:  node scripts/repair-halloy-nicks.ts --user <name> --dry-run
+-- Repair with:  npx tsx scripts/repair-halloy-nicks.ts --user <name> --dry-run
 -- then re-run without --dry-run.
 
 
 -- ===========================================================================
--- 5. Reaction rows. Nothing ever deleted these before this fork, so a large
---    count here on a small install is the unbounded-growth bug.
+-- 5. Reaction rows. Each message holds at most 64; a much larger count per
+--    message than that means rows from before the cap.
 -- ===========================================================================
 SELECT COUNT(*) AS reaction_rows,
        SUM(CHAR_LENGTH(target) > 64) AS oversized_targets
 FROM   reactions WHERE user = @u;
 
--- Reactions whose target no longer names a stored message (orphans that no
--- code path could reclaim):
+-- Reactions whose target no longer names a stored message:
 SELECT COUNT(*) AS orphaned
 FROM   reactions r
 LEFT   JOIN messages m ON m.user = r.user AND m.msgid = r.target
@@ -140,8 +131,8 @@ WHERE  r.user = @u AND m.id IS NULL;
 
 
 -- ===========================================================================
--- 6. Prove the search fix. (a) is what the old code did, (b) is what this
---    fork does now. Run both and compare the wall clock.
+-- 6. Channel search two ways: MATCH, and the indexed LIKE scan the server
+--    uses for a channel. Run both and compare the wall clock.
 -- ===========================================================================
 SET @t0 := NOW(6);
 SELECT COUNT(*) FROM (
@@ -150,7 +141,7 @@ SELECT COUNT(*) FROM (
     AND  MATCH(text) AGAINST ('"mornin"' IN BOOLEAN MODE)
     AND  network = @net AND channel = @chan
   ORDER  BY time DESC, id DESC LIMIT 100) x;
-SELECT TIMESTAMPDIFF(MICROSECOND, @t0, NOW(6)) / 1000 AS old_fulltext_ms;
+SELECT TIMESTAMPDIFF(MICROSECOND, @t0, NOW(6)) / 1000 AS fulltext_ms;
 
 SET @t0 := NOW(6);
 SELECT COUNT(*) FROM (
@@ -159,9 +150,9 @@ SELECT COUNT(*) FROM (
     AND  type IN ('message', 'action', 'notice')
     AND  text LIKE '%mornin%'
   ORDER  BY time DESC, id DESC LIMIT 100) x;
-SELECT TIMESTAMPDIFF(MICROSECOND, @t0, NOW(6)) / 1000 AS new_scoped_like_ms;
+SELECT TIMESTAMPDIFF(MICROSECOND, @t0, NOW(6)) / 1000 AS scoped_like_ms;
 
--- And the plan for the new path. Want: key = user_network_channel_time,
+-- And the plan for the scoped path. Want: key = user_network_channel_time,
 -- type = range, and NO "Using filesort" in Extra.
 EXPLAIN
 SELECT id, msg, type, time, network, channel, msgid

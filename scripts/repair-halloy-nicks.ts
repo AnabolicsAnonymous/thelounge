@@ -5,7 +5,7 @@
  * Run the dry run FIRST and read what it prints:
  *
  *   MARIADB_PASSWORD=secret ts-node scripts/repair-halloy-nicks.ts \
- *     --users /config/users/Anabol.json --user Anabol --host 10.0.0.1 --dry-run
+ *     --users ~/.thelounge/users/alice.json --user alice --host 10.0.0.1 --dry-run
  *
  * then the same command without --dry-run.
  *
@@ -92,7 +92,7 @@ const NICK = "JSON_VALUE(msg, '$.from.nick')";
 const MANGLED = `${NICK} REGEXP '${splitBareAt ? "[!@]" : "[!]"}|^[ ~&@%+]'`;
 
 if (!usersPath || !userName) {
-	console.error("usage: --users <Anabol.json> --user <name>");
+	console.error("usage: --users <user.json> --user <name>");
 	console.error("       [--host H] [--port P] [--dbuser U] [--database D]");
 	console.error("       [--page N] [--dry-run] [--split-bare-at]");
 	console.error("       password comes from MARIADB_PASSWORD");
@@ -125,6 +125,8 @@ async function main() {
 		connectionLimit: 2,
 		bigIntAsNumber: true,
 		acquireTimeout: 120000,
+		// Otherwise a driver error quotes every bound value, i.e. message text.
+		logParam: false,
 	});
 
 	const conn = await pool.getConnection();
@@ -282,7 +284,7 @@ async function main() {
 	console.log("\nHALLOY NICK REPAIR DONE");
 }
 
-void main().catch((e) => {
-	console.error("REPAIR FAILED:", e);
+void main().catch((e: any) => {
+	console.error("REPAIR FAILED:", e?.sqlMessage ?? e?.message ?? String(e));
 	process.exit(1);
 });
