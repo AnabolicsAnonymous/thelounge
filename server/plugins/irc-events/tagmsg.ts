@@ -95,7 +95,11 @@ export default <IrcEventHandler>function (irc, network) {
 			return;
 		}
 
-		chan.applyReaction(reactedTo, data.nick, reaction, Boolean(removed));
+		// Reactions to messages that are not loaded, or past the per-message
+		// limit, are dropped so a peer cannot grow the store without bound.
+		if (!chan.applyReaction(reactedTo, data.nick, reaction, Boolean(removed))) {
+			return;
+		}
 
 		client.emit("reaction", {
 			network: network.uuid,

@@ -311,13 +311,14 @@ class Chan {
 		}
 
 		try {
-			const messages = await client.messageProvider.getMessages(
-				network,
-				this,
-				() => client.idMsg++
-			);
+			// Ids order messages on the client, so history gets a block reserved
+			// before the read: messages arriving meanwhile must sort after it.
+			let nextId = client.idMsg;
+			client.idMsg += Config.values.maxHistory < 0 ? 100000 : Config.values.maxHistory;
 
-			if (messages.length === 0) {
+			const stored = await client.messageProvider.getMessages(network, this, () => nextId++);
+
+			if (stored.length === 0) {
 				if (network.irc!.network.cap.isEnabled("znc.in/playback")) {
 					requestZncPlayback(this, network, 0);
 				}
@@ -325,15 +326,19 @@ class Chan {
 				return;
 			}
 
-			// Reactions live beside the messages, so they have to be reattached when
-			// history is loaded or they would only ever appear on messages that
-			// arrived while this session was open.
-			//
-			// Deliberately its own try/catch rather than sharing the one around the
-			// message load: reactions are decoration, and letting a failed reaction
-			// query throw past the assignment below would open the channel with no
-			// history at all.
-			await attachReactions(client, network, this, messages);
+			// History loaded from storage needs its reactions reattached. A failure
+			// there is handled inside, so it cannot cost the channel its history.
+			await attachReactions(client, network, this, stored);
+
+			// A message that arrived while the store was being read may already be in
+			// its answer.
+			const key = (m: Msg) => `${m.time.getTime()} ${m.type} ${m.from?.nick} ${m.text}`;
+			const live = new Set(this.messages.map(key));
+			const messages = stored.filter((m) => !live.has(key(m)));
+
+			if (messages.length === 0) {
+				return;
+			}
 
 			this.messages = messages.concat(this.messages);
 

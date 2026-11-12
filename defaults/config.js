@@ -297,7 +297,7 @@ module.exports = {
 	// - `text`: Messages per network and channel will be stored as text files.
 	//   **Messages will not be reloaded on restart.**
 	// - `sqlite`: Messages are stored in SQLite database files, one per user.
-	// - `mariadb`: Messages are stored in a MariaDB (or MySQL) server, configured
+	// - `mariadb`: Messages are stored in a MariaDB server, configured
 	//   with the `mariadb` key below. Unlike `sqlite`, queries do not block the
 	//   server while they run, so this scales to very large histories and to
 	//   multiple concurrent users. Only one of `sqlite` and `mariadb` may be

@@ -12,6 +12,11 @@ socket.on("more", async (data) => {
 		return;
 	}
 
+	// History that arrives after the first live messages is all read.
+	if (!channel.firstUnread && channel.messages.length > 0 && data.messages.length > 0) {
+		channel.firstUnread = data.messages[data.messages.length - 1].id;
+	}
+
 	channel.inputHistory = channel.inputHistory.concat(
 		extractInputHistory(data.messages, 100 - channel.inputHistory.length)
 	);
