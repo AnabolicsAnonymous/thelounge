@@ -10,6 +10,7 @@ import mode from "../../../server/plugins/irc-events/mode";
 import topic from "../../../server/plugins/irc-events/topic";
 import tagmsg from "../../../server/plugins/irc-events/tagmsg";
 import cap from "../../../server/plugins/irc-events/cap";
+import welcome from "../../../server/plugins/irc-events/welcome";
 import modeInput from "../../../server/plugins/inputs/mode";
 import Chan from "../../../server/models/chan";
 import {ChanType} from "../../../shared/types/chan";
@@ -55,6 +56,16 @@ describe("IRC events with missing parameters", function () {
 		network.setNick("me");
 		irc.emit("nick", {nick: "me"});
 		expect(network.nick).to.equal("me");
+	});
+
+	it("should keep the nick and not save on a welcome without a nick", function () {
+		let saved = false;
+		client.save = () => (saved = true);
+		welcome.call(client, irc, network as any);
+		network.setNick("me");
+		irc.emit("registered", {});
+		expect(network.nick).to.equal("me");
+		expect(saved).to.be.false;
 	});
 });
 

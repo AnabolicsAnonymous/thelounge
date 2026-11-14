@@ -18,6 +18,7 @@ const Helper = {
 	getVersionNumber,
 	getGitCommit,
 	ip2hex,
+	ipv6Words,
 	parseHostmask,
 	compareHostmask,
 	compareWithWildcard,
@@ -50,6 +51,29 @@ function ip2hex(address: string) {
 			return hex;
 		})
 		.join("");
+}
+
+// The eight 16-bit groups of an address that net.isIPv6 accepts.
+function ipv6Words(address: string): number[] {
+	const parse = (part: string) =>
+		part === ""
+			? []
+			: part.split(":").flatMap((group) => {
+					if (!group.includes(".")) {
+						return [parseInt(group, 16)];
+					}
+
+					const [a, b, c, d] = group.split(".").map(Number);
+					return [(a << 8) | b, (c << 8) | d];
+			  });
+
+	const [head, tail] = address.replace(/%.*$/, "").split("::").map(parse);
+
+	if (tail === undefined) {
+		return head;
+	}
+
+	return [...head, ...new Array<number>(8 - head.length - tail.length).fill(0), ...tail];
 }
 
 // Expand ~ into the current user home dir.

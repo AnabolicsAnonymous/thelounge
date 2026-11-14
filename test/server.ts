@@ -349,6 +349,39 @@ describe("Server", function () {
 				});
 			}));
 
+		it("should not let parallel connections each get the free attempts", () =>
+			new Promise<void>((resolve) => {
+				const compareSpy = sinon.spy(Helper.password, "compare");
+				const sockets = Array.from({length: 10}, () =>
+					io(webURL, {
+						path: "/socket.io/",
+						reconnection: false,
+						transports: ["websocket"],
+					})
+				);
+				let failed = 0;
+				let throttled = 0;
+
+				for (const s of sockets) {
+					s.on("auth:start", () => {
+						s.emit("auth:perform", {user: "burst", password: "wrong"});
+					});
+					s.on("auth:failed", (data?: {throttled?: boolean}) => {
+						if (data?.throttled) {
+							throttled++;
+						}
+
+						if (++failed === sockets.length) {
+							compareSpy.restore();
+							sockets.forEach((other) => other.close());
+							expect(compareSpy.callCount).to.equal(5);
+							expect(throttled).to.equal(5);
+							resolve();
+						}
+					});
+				}
+			}));
+
 		it("should check one password at a time per connection", () =>
 			new Promise<void>((resolve) => {
 				const compareSpy = sinon.spy(Helper.password, "compare");
@@ -389,5 +422,117 @@ describe("Server", function () {
 					socket.emit("auth:perform", {user: "probe", password: "wrong"});
 				});
 			}));
+	});
+
+	it("should log a repeated uncaught exception once a minute", async function () {
+		if (!server.listening) {
+			await new Promise((resolve) => server.once("listening", resolve));
+		}
+
+		const clock = sinon.useFakeTimers({now: Date.now(), toFake: ["Date"]});
+		const errorStub = sinon.stub(log, "error");
+		const handler = process
+			.listeners("uncaughtException")
+			.find((l) => String(l).includes("Uncaught exception"))!;
+
+		try {
+			for (let i = 0; i < 6; i++) {
+				if (i === 5) {
+					expect(errorStub.callCount).to.equal(1);
+					clock.tick(61 * 1000);
+				}
+
+				handler(new Error(`hostile input ${i}`), "uncaughtException");
+			}
+
+			expect(errorStub.callCount).to.equal(2);
+			expect(String(errorStub.lastCall.args[0])).to.include("4 more");
+		} finally {
+			errorStub.restore();
+			clock.restore();
+		}
+	});
+
+	describe("sign-in throttle", function () {
+		let clock: sinon.SinonFakeTimers;
+		let throttle: typeof import("../server/server");
+
+		beforeAll(async function () {
+			throttle = await import("../server/server");
+		});
+
+		beforeEach(function () {
+			clock = sinon.useFakeTimers({now: Date.now(), toFake: ["Date"]});
+		});
+
+		afterEach(function () {
+			clock.restore();
+		});
+
+		const attempts = (ip: string, user: string, n: number) =>
+			Array.from({length: n}, () => throttle.reserveAuthAttempt(ip, user));
+
+		// Waits out each delay until it reaches its 15 minute cap.
+		function pushToCap(ip: string, user: string) {
+			attempts(ip, user, 5);
+
+			for (let i = 0; i < 15; i++) {
+				clock.tick(15 * 60 * 1000);
+				throttle.reserveAuthAttempt(ip, user);
+			}
+
+			clock.tick(15 * 60 * 1000);
+		}
+
+		it("does not hand out a fresh burst once the delay is at its cap", function () {
+			pushToCap("192.0.2.10", "capped");
+			expect(attempts("192.0.2.10", "capped", 3)).to.deep.equal([true, false, false]);
+			clock.tick(15 * 60 * 1000);
+			expect(attempts("192.0.2.10", "capped", 2)).to.deep.equal([true, false]);
+		});
+
+		it("forgets a bucket left alone long enough", function () {
+			pushToCap("192.0.2.11", "idle");
+			clock.tick(16 * 60 * 1000);
+			expect(attempts("192.0.2.11", "idle", 6)).to.deep.equal([
+				true,
+				true,
+				true,
+				true,
+				true,
+				false,
+			]);
+		});
+
+		it("throttles a user name per address, in any case", function () {
+			expect(attempts("192.0.2.12", "Alice", 5)).to.not.include(false);
+			expect(throttle.reserveAuthAttempt("192.0.2.12", "alice")).to.be.false;
+			expect(throttle.reserveAuthAttempt("192.0.2.12", "bob")).to.be.true;
+			expect(throttle.reserveAuthAttempt("192.0.2.13", "alice")).to.be.true;
+		});
+
+		it("gives a successful sign-in its attempt back", function () {
+			attempts("192.0.2.14", "carol", 4);
+			throttle.settleAuthAttempt("192.0.2.14", "carol", true);
+			expect(attempts("192.0.2.14", "carol", 5)).to.not.include(false);
+		});
+
+		it("throttles a whole address after more attempts across users", function () {
+			const results = Array.from({length: 31}, (_, i) =>
+				throttle.reserveAuthAttempt("192.0.2.15", `user${i}`)
+			);
+			expect(results.slice(0, 30)).to.not.include(false);
+			expect(results[30]).to.be.false;
+			expect(throttle.reserveAuthAttempt("192.0.2.16", "user0")).to.be.true;
+		});
+
+		it("buckets IPv6 by /64 but keeps IPv4-mapped addresses apart", function () {
+			attempts("2001:db8:1:2::1", "dave", 5);
+			expect(throttle.reserveAuthAttempt("2001:db8:1:2:ffff::9", "dave")).to.be.false;
+			expect(throttle.reserveAuthAttempt("2001:db8:1:3::1", "dave")).to.be.true;
+
+			attempts("::ffff:198.51.100.1", "erin", 5);
+			expect(throttle.reserveAuthAttempt("::ffff:198.51.100.2", "erin")).to.be.true;
+		});
 	});
 });

@@ -6,6 +6,11 @@ export default <IrcEventHandler>function (irc, network) {
 	const client = this;
 
 	irc.on("registered", function (data) {
+		// Without this the network nick becomes undefined and gets saved
+		if (typeof data.nick !== "string" || !data.nick) {
+			return;
+		}
+
 		network.setNick(data.nick);
 
 		const lobby = network.getLobby();
