@@ -27,7 +27,7 @@ type NoPayloadEventHandler = EventHandler<void>;
 
 interface ServerToClientEvents {
 	"auth:start": (serverHash: number) => void;
-	"auth:failed": NoPayloadEventHandler;
+	"auth:failed": (data?: {throttled?: boolean}) => void;
 	"auth:success": NoPayloadEventHandler;
 
 	"upload:auth": (token: string) => void;

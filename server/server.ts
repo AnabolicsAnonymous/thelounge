@@ -329,14 +329,10 @@ export default async function (
 		// From here on a throw comes from a single socket event, IRC line or
 		// request; exiting would drop every other user along with it.
 		process.on("uncaughtException", (err) => {
-			log.error(`Uncaught exception: ${err.stack ?? String(err)}`);
+			logProcessError("Uncaught exception", err);
 		});
 		process.on("unhandledRejection", (reason) => {
-			log.error(
-				`Unhandled promise rejection: ${
-					reason instanceof Error ? reason.stack ?? reason.message : String(reason)
-				}`
-			);
+			logProcessError("Unhandled promise rejection", reason);
 		});
 
 		// Clear storage folder after server starts successfully
@@ -354,6 +350,33 @@ export default async function (
 	});
 
 	return server;
+}
+
+// A peer able to trigger the same throw at will must not be able to fill the
+// disk, so each distinct stack is logged at most once a minute.
+const processErrors = new Map<string, {last: number; suppressed: number}>();
+
+export function logProcessError(what: string, reason: unknown) {
+	const text = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
+	// Keyed on the frames, not the message, which may carry remote input.
+	const key = `${what}\n${text.split("\n").slice(1).join("\n") || text}`;
+	const now = Date.now();
+	const seen = processErrors.get(key);
+
+	if (seen && now - seen.last < 60 * 1000) {
+		seen.suppressed++;
+		return;
+	}
+
+	if (!seen && processErrors.size >= 1000) {
+		processErrors.clear();
+	}
+
+	const repeats = seen?.suppressed
+		? ` (${seen.suppressed} more like it in the last minute were not logged)`
+		: "";
+	log.error(`${what}: ${text}${repeats}`);
+	processErrors.set(key, {last: now, suppressed: 0});
 }
 
 function getClientLanguage(socket: Socket): string | undefined {
@@ -544,10 +567,7 @@ function initializeClient(
 			return;
 		}
 
-		// The same target bound the inbound TAGMSG path applies. The two used to
-		// disagree — outbound took any non-empty string — so a msgid this server
-		// happily stored for your own reaction was rejected when the identical
-		// reaction came back from somebody else.
+		// The same target bound the inbound TAGMSG path applies.
 		if (!isValidReaction(data.reaction) || !isValidReactionTarget(data.msgid)) {
 			return;
 		}
@@ -1010,10 +1030,7 @@ function initializeClient(
 					const reason = e.sqlMessage ?? e.message;
 					log.error(`Fetching message context failed for ${client.name}: ${reason}`);
 
-					// Every path answers, including this one. The client shows a
-					// spinner until something arrives, so staying silent here hangs
-					// it permanently — the exact "I click and nothing happens, and
-					// nothing tells me why" the user reported.
+					// The client shows a spinner until an answer arrives, failure included.
 					const failure: MessageContextResponseWithError = {
 						chan: target,
 						requestId,
@@ -1195,10 +1212,15 @@ function getClientConfiguration(): SharedConfiguration | LockedSharedConfigurati
 // frames on one socket would all be checked and could all succeed together.
 const pendingAuth = new WeakSet<Socket>();
 
-// Failed password checks per address. After a few free attempts each one has
-// to wait twice as long as the last before another is checked.
-const authFailures = new Map<string, {count: number; last: number}>();
+// Password checks per address and per address + user name. An attempt is
+// counted before it is checked, so parallel connections cannot all get in,
+// and after the free attempts each one has to wait twice as long as the last.
+type AuthBucket = {count: number; last: number; free: number};
+const authAttempts = new Map<string, AuthBucket>();
 const AUTH_FREE_ATTEMPTS = 5;
+// Higher, so one guesser behind a shared address cannot lock every user out.
+const AUTH_FREE_ATTEMPTS_PER_ADDRESS = 30;
+const AUTH_MAX_DELAY = 15 * 60 * 1000;
 const AUTH_FORGET_AFTER = 15 * 60 * 1000;
 
 function performAuthentication(this: Socket, data: AuthPerformData) {
@@ -1347,9 +1369,10 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 	}
 
 	const ip = getClientIp(socket);
+	const user = data.user;
 
-	if (authRetryDelay(ip) > 0) {
-		socket.emit("auth:failed");
+	if (!reserveAuthAttempt(ip, user)) {
+		socket.emit("auth:failed", {throttled: true});
 		return;
 	}
 
@@ -1357,12 +1380,11 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 
 	Auth.initialize().then(() => {
 		// Perform password checking
-		Auth.auth(manager, client, data.user, data.password, (success: boolean) => {
-			if (success) {
-				authFailures.delete(ip);
-			} else {
+		Auth.auth(manager, client, user, data.password, (success: boolean) => {
+			settleAuthAttempt(ip, user, success);
+
+			if (!success) {
 				pendingAuth.delete(socket);
-				recordAuthFailure(ip);
 			}
 
 			authCallback(success);
@@ -1370,40 +1392,96 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 	});
 }
 
-function authRetryDelay(ip: string) {
-	const entry = authFailures.get(ip);
+// [address bucket, address + user bucket]
+function authBucketKeys(ip: string, user: string) {
+	let address = ip;
 
-	if (!entry || entry.count < AUTH_FREE_ATTEMPTS) {
-		return 0;
+	// Whoever holds an IPv6 address usually holds its whole /64.
+	if (net.isIPv6(ip)) {
+		const words = Helper.ipv6Words(ip);
+		const mapped = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff;
+
+		if (!mapped) {
+			address = `${words
+				.slice(0, 4)
+				.map((w) => w.toString(16))
+				.join(":")}::/64`;
+		}
 	}
 
-	const delay = Math.min(1000 * 2 ** (entry.count - AUTH_FREE_ATTEMPTS), AUTH_FORGET_AFTER);
-	return Math.max(0, entry.last + delay - Date.now());
+	return [`address ${address}`, `account ${address} ${user.toLowerCase()}`] as const;
 }
 
-function recordAuthFailure(ip: string) {
-	const now = Date.now();
-	const entry = authFailures.get(ip);
+function authDelay(entry: AuthBucket) {
+	return entry.count < entry.free
+		? 0
+		: Math.min(1000 * 2 ** (entry.count - entry.free), AUTH_MAX_DELAY);
+}
 
-	if (entry && now - entry.last < AUTH_FORGET_AFTER) {
-		entry.count++;
-		entry.last = now;
-		return;
+// Not merely past its delay: a bucket at the cap must not reset after one wait.
+function isAuthBucketStale(entry: AuthBucket, now: number) {
+	return now - entry.last >= authDelay(entry) + AUTH_FORGET_AFTER;
+}
+
+// Counts the attempt and returns true when it may be checked now.
+export function reserveAuthAttempt(ip: string, user: string) {
+	const now = Date.now();
+	const keys = authBucketKeys(ip, user);
+
+	if (
+		keys.some((key) => {
+			const entry = authAttempts.get(key);
+			return entry && entry.last + authDelay(entry) > now;
+		})
+	) {
+		return false;
 	}
 
-	if (authFailures.size >= 10000) {
-		for (const [key, value] of authFailures) {
-			if (now - value.last >= AUTH_FORGET_AFTER) {
-				authFailures.delete(key);
+	for (const [i, key] of keys.entries()) {
+		const entry = authAttempts.get(key);
+
+		if (entry && !isAuthBucketStale(entry, now)) {
+			entry.count++;
+			entry.last = now;
+			continue;
+		}
+
+		if (authAttempts.size >= 10000) {
+			for (const [k, value] of authAttempts) {
+				if (isAuthBucketStale(value, now)) {
+					authAttempts.delete(k);
+				}
+			}
+
+			if (authAttempts.size >= 10000) {
+				authAttempts.delete(authAttempts.keys().next().value!);
 			}
 		}
 
-		if (authFailures.size >= 10000) {
-			authFailures.delete(authFailures.keys().next().value!);
-		}
+		authAttempts.set(key, {
+			count: 1,
+			last: now,
+			free: i === 0 ? AUTH_FREE_ATTEMPTS_PER_ADDRESS : AUTH_FREE_ATTEMPTS,
+		});
 	}
 
-	authFailures.set(ip, {count: 1, last: now});
+	return true;
+}
+
+// A successful sign-in gives its attempt back.
+export function settleAuthAttempt(ip: string, user: string, success: boolean) {
+	if (!success) {
+		return;
+	}
+
+	const [address, account] = authBucketKeys(ip, user);
+	const entry = authAttempts.get(address);
+
+	if (entry) {
+		entry.count = Math.max(0, entry.count - 1);
+	}
+
+	authAttempts.delete(account);
 }
 
 function reverseDnsLookup(ip: string, callback: (hostname: string) => void) {

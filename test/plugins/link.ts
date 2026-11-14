@@ -4,7 +4,7 @@ import {expect} from "vitest";
 import sinon from "ts-sinon";
 import util from "../util";
 import Config from "../../server/config";
-import link from "../../server/plugins/irc-events/link";
+import link, {isBlockedAddress} from "../../server/plugins/irc-events/link";
 import {LinkPreview} from "../../shared/types/msg";
 
 describe("Link plugin", function () {
@@ -838,6 +838,24 @@ describe("Link plugin address filtering", function () {
 			expect(message.previews).to.be.empty;
 		});
 	}
+
+	it("should block IPv4 addresses embedded in IPv6 by their IPv4 rules", function () {
+		for (const address of [
+			"64:ff9b::a9fe:a9fe",
+			"64:ff9b::127.0.0.1",
+			"2002:a00:1::",
+			"2002:c0a8:101::1",
+			"::ffff:10.0.0.1",
+			"::10.0.0.1",
+			"fec0::1",
+		]) {
+			expect(isBlockedAddress(address), address).to.be.true;
+		}
+
+		for (const address of ["64:ff9b::808:808", "2002:808:808::1", "2606:4700::1111"]) {
+			expect(isBlockedAddress(address), address).to.be.false;
+		}
+	});
 
 	it("should not fetch a hostname that resolves to loopback", function () {
 		return new Promise<void>((resolve) => {

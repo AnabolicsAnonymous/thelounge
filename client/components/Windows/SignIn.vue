@@ -46,7 +46,7 @@
 				</RevealPassword>
 			</div>
 
-			<div v-if="errorShown" class="error">Authentication failed.</div>
+			<div v-if="errorShown" class="error">{{ errorShown }}</div>
 
 			<button :disabled="inFlight" type="submit" class="btn">Sign in</button>
 		</form>
@@ -66,14 +66,16 @@ export default defineComponent({
 	},
 	setup() {
 		const inFlight = ref(false);
-		const errorShown = ref(false);
+		const errorShown = ref("");
 
 		const username = ref(storage.get("user") || "");
 		const password = ref("");
 
-		const onAuthFailed = () => {
+		const onAuthFailed = (data?: {throttled?: boolean}) => {
 			inFlight.value = false;
-			errorShown.value = true;
+			errorShown.value = data?.throttled
+				? "Too many attempts, try again later."
+				: "Authentication failed.";
 		};
 
 		const onSubmit = (event: Event) => {
@@ -84,7 +86,7 @@ export default defineComponent({
 			}
 
 			inFlight.value = true;
-			errorShown.value = false;
+			errorShown.value = "";
 
 			const values = {
 				user: username.value,

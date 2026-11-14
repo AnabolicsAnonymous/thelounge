@@ -8,6 +8,7 @@ import mime from "mime-types";
 
 import log from "../../log";
 import Config from "../../config";
+import Helper from "../../helper";
 import {findLinksWithSchema} from "../../../shared/linkify";
 import {LinkPreview} from "../../../shared/types/msg";
 import storage from "../storage";
@@ -51,14 +52,38 @@ for (const [address, prefix] of [
 	["100::", 64],
 	["fc00::", 7],
 	["fe80::", 10],
+	["fec0::", 10],
 	["ff00::", 8],
 ] as const) {
 	blockedAddresses.addSubnet(address, prefix, "ipv6");
 }
 
-function isBlockedAddress(address: string) {
+export function isBlockedAddress(address: string) {
 	const family = net.isIP(address);
-	return family !== 0 && blockedAddresses.check(address, family === 6 ? "ipv6" : "ipv4");
+
+	if (family === 0) {
+		return false;
+	}
+
+	if (family === 4) {
+		return blockedAddresses.check(address, "ipv4");
+	}
+
+	// NAT64 (64:ff9b::/96) and 6to4 (2002::/16) reach the IPv4 address inside.
+	const w = Helper.ipv6Words(address);
+	const embedded =
+		w[0] === 0x64 && w[1] === 0xff9b && w.slice(2, 6).every((x) => x === 0)
+			? [w[6], w[7]]
+			: w[0] === 0x2002
+			? [w[1], w[2]]
+			: undefined;
+
+	if (embedded) {
+		const v4 = embedded.flatMap((x) => [x >> 8, x & 0xff]).join(".");
+		return blockedAddresses.check(v4, "ipv4");
+	}
+
+	return blockedAddresses.check(address, "ipv6");
 }
 
 // Checking the addresses got actually connects to leaves no window for DNS rebinding.

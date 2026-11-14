@@ -337,6 +337,12 @@ class Chan {
 			const messages = stored.filter((m) => !live.has(key(m)));
 
 			if (messages.length === 0) {
+				if (network.irc!.network.cap.isEnabled("znc.in/playback")) {
+					const from = Math.floor(stored[stored.length - 1].time.getTime() / 1000);
+
+					requestZncPlayback(this, network, from);
+				}
+
 				return;
 			}
 
