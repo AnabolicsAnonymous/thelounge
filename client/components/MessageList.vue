@@ -1,6 +1,14 @@
 <template>
 	<div ref="chat" class="chat" tabindex="-1">
-		<div v-show="channel.moreHistoryAvailable" class="show-more">
+		<div
+			v-show="
+				channel.moreHistoryAvailable ||
+				(network.serverOptions.chathistory &&
+					!channel.serverHistoryExhausted &&
+					(channel.type === 'channel' || channel.type === 'query'))
+			"
+			class="show-more"
+		>
 			<button
 				ref="loadMoreButton"
 				:disabled="channel.historyLoading || !store.state.isConnected"

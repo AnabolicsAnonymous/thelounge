@@ -14,7 +14,12 @@ export default <IrcEventHandler>function (irc, network) {
 	irc.on("user updated", function (data) {
 		// 'user updated' is also emitted for SETNAME (no host change). Ignore
 		// those here — the chghost message template doesn't represent gecos.
-		if (data.ident === data.new_ident && data.hostname === data.new_hostname) {
+		// SETNAME carries no new_ident/new_hostname at all.
+		if (
+			typeof data.new_ident !== "string" ||
+			typeof data.new_hostname !== "string" ||
+			(data.ident === data.new_ident && data.hostname === data.new_hostname)
+		) {
 			return;
 		}
 

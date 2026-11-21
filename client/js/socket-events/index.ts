@@ -6,6 +6,7 @@ import "./join";
 import "./more";
 import "./msg";
 import "./msg_preview";
+import "./msg_redacted";
 import "./msg_special";
 import "./names";
 import "./network";

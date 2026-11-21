@@ -8,6 +8,7 @@ import Helper, {Hostmask} from "../helper";
 import Config, {WebIRC} from "../config";
 import STSPolicies from "../plugins/sts";
 import ClientCertificate, {ClientCertificateType} from "../plugins/clientCertificate";
+import ScramSha256 from "../plugins/scram";
 import Client from "../client";
 import log from "../log";
 import {MessageType} from "../../shared/types/msg";
@@ -15,6 +16,7 @@ import {ChanType} from "../../shared/types/chan";
 import {SharedNetwork} from "../../shared/types/network";
 
 const MAX_CHANNELS = 1000;
+const SCRAM = "SCRAM-SHA-256";
 
 type RawMiddleware = (
 	command: string,
@@ -153,6 +155,8 @@ class Network {
 		// instead of leaving them as unexplained booleans.
 		clientTagDeny: string[];
 		MONITOR: number | null;
+		chathistory: boolean;
+		redaction: boolean;
 	};
 
 	monitorList!: string[];
@@ -195,6 +199,8 @@ class Network {
 				supportsReact: false,
 				clientTagDeny: [],
 				MONITOR: null,
+				chathistory: false,
+				redaction: false,
 			},
 
 			proxyHost: "",
@@ -280,7 +286,7 @@ class Network {
 			this.proxyPort = 1080;
 		}
 
-		if (!["", "plain", "external"].includes(this.sasl)) {
+		if (!["", "plain", "scram", "external"].includes(this.sasl)) {
 			this.sasl = "";
 		}
 
@@ -354,8 +360,39 @@ class Network {
 		// Commands and events are dispatched synchronously from the socket's data
 		// handler, so a line irc-framework or an event handler cannot cope with
 		// would otherwise escape as an uncaught exception. Drop that line instead.
+		let scram: ScramSha256 | null = null;
+
 		this.irc.use((_irc: unknown, rawMiddleware: {use: (fn: RawMiddleware) => void}) => {
-			rawMiddleware.use((command, _message, _rawLine, _client, next) => {
+			rawMiddleware.use((command, message, rawLine, _client, next) => {
+				// irc-framework only speaks PLAIN and EXTERNAL itself
+				if (command === "AUTHENTICATE" && this.irc.options.sasl_mechanism === SCRAM) {
+					const param = (message as {params?: unknown[]}).params?.[0];
+
+					if (typeof param === "string") {
+						scram ??= this.createScram(client);
+						scram.receive(param);
+					}
+
+					return;
+				}
+
+				if (command === "CAP" && / LS /.test(rawLine)) {
+					scram = null;
+				}
+
+				// Servers offering both replay history the same way; prefer the
+				// standard one, which can also page back further.
+				if (
+					command === "CAP" &&
+					/ LS /.test(rawLine) &&
+					/[\s:]draft\/chathistory(?=[\s=]|$)/.test(rawLine)
+				) {
+					this.irc.command_handler.request_extra_caps =
+						this.irc.command_handler.request_extra_caps.filter(
+							(cap: string) => cap !== "znc.in/playback"
+						);
+				}
+
 				try {
 					next();
 				} catch (e: any) {
@@ -372,7 +409,30 @@ class Network {
 			"znc.in/self-message", // Legacy echo-message for ZNC
 			"znc.in/playback", // See http://wiki.znc.in/Playback
 			"extended-monitor", // https://ircv3.net/specs/extensions/extended-monitor
+			"draft/chathistory", // https://ircv3.net/specs/extensions/chathistory
+			"draft/read-marker", // https://ircv3.net/specs/extensions/read-marker
+			"draft/message-redaction", // https://ircv3.net/specs/extensions/message-redaction
+			"draft/channel-rename", // https://ircv3.net/specs/extensions/channel-rename
+			"draft/account-registration", // https://ircv3.net/specs/extensions/account-registration
+			"draft/extended-isupport", // https://ircv3.net/specs/extensions/extended-isupport
 		]);
+	}
+
+	createScram(this: NetworkWithIrcFramework, client: Client) {
+		return new ScramSha256(
+			this.saslAccount,
+			this.saslPassword,
+			(payload) => this.irc.raw("AUTHENTICATE", payload),
+			(reason) =>
+				this.getLobby().pushMessage(
+					client,
+					new Msg({
+						type: MessageType.ERROR,
+						text: `SASL authentication failed: ${reason}`,
+					}),
+					true
+				)
+		);
 	}
 
 	setIrcFrameworkOptions(this: NetworkWithIrcFramework, client: Client) {
@@ -410,8 +470,13 @@ class Network {
 			this.irc.options.sasl_mechanism = "EXTERNAL";
 			this.irc.options.account = {};
 			this.irc.options.client_certificate = ClientCertificate.get(this.uuid);
-		} else if (this.sasl === "plain") {
-			delete this.irc.options.sasl_mechanism;
+		} else if (this.sasl === "plain" || this.sasl === "scram") {
+			if (this.sasl === "scram") {
+				this.irc.options.sasl_mechanism = SCRAM;
+			} else {
+				delete this.irc.options.sasl_mechanism;
+			}
+
 			this.irc.options.account = {
 				account: this.saslAccount,
 				password: this.saslPassword,

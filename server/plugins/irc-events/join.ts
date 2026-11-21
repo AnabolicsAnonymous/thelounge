@@ -52,7 +52,8 @@ export default <IrcEventHandler>function (irc, network) {
 		let chan = network.getChannel(data.channel);
 
 		if (typeof chan === "undefined") {
-			if (!network.canAddChannel()) {
+			// Someone else joining a channel we are not in is not ours to open
+			if (data.nick !== irc.user.nick || !network.canAddChannel()) {
 				return;
 			}
 

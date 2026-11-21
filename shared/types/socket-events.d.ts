@@ -88,8 +88,15 @@ interface ServerToClientEvents {
 	"users:online": EventHandler<{changedChannels: string[]; networkId: string}>;
 	"users:offline": EventHandler<{changedChannels: string[]; networkId: string}>;
 
-	more: EventHandler<{chan: number; messages: SharedMsg[]; totalMessages: number}>;
+	more: EventHandler<{
+		chan: number;
+		messages: SharedMsg[];
+		totalMessages: number;
+		// Set on pages fetched from the IRC server's own history (CHATHISTORY)
+		serverHistoryExhausted?: boolean;
+	}>;
 
+	"msg:redacted": EventHandler<{chan: number; msgid: string}>;
 	"msg:preview": EventHandler<{id: number; chan: number; preview: LinkPreview}>;
 	"msg:special": EventHandler<{chan: number; data?: Record<string, any>}>;
 	msg: EventHandler<{msg: SharedMsg; chan: number; highlight?: number; unread?: number}>;

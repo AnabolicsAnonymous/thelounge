@@ -1426,6 +1426,11 @@ textarea.input {
 	flex: 0 0 auto;
 }
 
+#chat .redacted {
+	color: var(--body-color-muted);
+	font-style: italic;
+}
+
 #chat .time {
 	color: var(--body-color-muted);
 	padding-left: 24px;

@@ -499,6 +499,17 @@ export function generateMessageContextMenu(
 		});
 	}
 
+	if (message.msgid && message.self && !message.redacted && network.serverOptions.redaction) {
+		items.push({
+			label: "Delete",
+			type: "item",
+			class: "action-delete",
+			action() {
+				socket.emit("input", {target: channel.id, text: `/redact ${message.msgid}`});
+			},
+		});
+	}
+
 	if (items.length > 0) {
 		items.push({type: "divider"});
 	}

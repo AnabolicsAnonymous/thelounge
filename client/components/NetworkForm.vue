@@ -340,6 +340,16 @@ the server tab on new connection"
 						/>
 						Username + password (SASL PLAIN)
 					</label>
+					<label class="opt">
+						<input
+							:checked="defaults.sasl === 'scram'"
+							type="radio"
+							name="sasl"
+							value="scram"
+							@change="setSaslAuth('scram')"
+						/>
+						Username + password, never sent in the clear (SASL SCRAM-SHA-256)
+					</label>
 					<label
 						v-if="!store.state.serverConfiguration?.public && defaults.tls"
 						class="opt"
@@ -355,7 +365,7 @@ the server tab on new connection"
 					</label>
 				</div>
 
-				<template v-if="defaults.sasl === 'plain'">
+				<template v-if="defaults.sasl === 'plain' || defaults.sasl === 'scram'">
 					<div class="connect-row">
 						<label for="connect:username">Account</label>
 						<input
