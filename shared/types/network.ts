@@ -25,6 +25,10 @@ export type SharedServerOptions = {
 	// are still accepted either way, since the sending client picks the tag.
 	supportsReact: boolean;
 	MONITOR: number | null;
+	// Server keeps channel history the client can page back through (draft/chathistory)
+	chathistory: boolean;
+	// Messages can be deleted (draft/message-redaction)
+	redaction: boolean;
 };
 
 export type SharedNetworkStatus = {

@@ -22,6 +22,11 @@ socket.on("more", async (data) => {
 	);
 	channel.moreHistoryAvailable =
 		data.totalMessages > channel.messages.length + data.messages.length;
+
+	if (data.serverHistoryExhausted !== undefined) {
+		channel.serverHistoryExhausted = data.serverHistoryExhausted;
+	}
+
 	// History for a query opened by an incoming message can arrive after that
 	// message and contain it again.
 	channel.messages = withoutKnownMsgids(channel.messages, data.messages).concat(channel.messages);

@@ -65,7 +65,8 @@
 					:network="network"
 					:channel="channel"
 					dir="auto"
-				/>&#32;<ParsedMessage :message="message" />
+				/>&#32;<span v-if="message.redacted" class="redacted">Message deleted</span
+				><ParsedMessage v-else :message="message" />
 				<LinkPreview
 					v-for="preview in message.previews"
 					:key="preview.link"
@@ -117,7 +118,8 @@
 					><span></span
 				></span>
 				<StatusmsgMarker :group="message.statusmsgGroup" />
-				<ParsedMessage :network="network" :message="message" />
+				<span v-if="message.redacted" class="redacted">Message deleted</span>
+				<ParsedMessage v-else :network="network" :message="message" />
 				<LinkPreview
 					v-for="preview in message.previews"
 					:key="preview.link"

@@ -35,6 +35,12 @@ declare module "irc-framework" {
 		target: string;
 		time?: number;
 		multiline?: boolean;
+		batch?: BatchInfo;
+	}
+	export interface BatchInfo {
+		id: string;
+		type: string;
+		params: string[];
 	}
 	export interface JoinEventArgs {
 		account: boolean;
@@ -149,6 +155,9 @@ declare module "irc-framework" {
 
 		// TODO
 		/** Request */ requestCap(capability: string[]): void;
+
+		/** Caps requested on top of irc-framework's own, copied here on each connect. */
+		command_handler: {request_extra_caps: string[]};
 
 		use(a: any): any;
 

@@ -34,6 +34,8 @@ import {
 import {SharedChan, ChanType} from "../shared/types/chan";
 import {SharedNetwork} from "../shared/types/network";
 import {ServerToClientEvents} from "../shared/types/socket-events";
+import {requestOlderHistory} from "./plugins/irc-events/chathistory";
+import {markRead} from "./plugins/irc-events/readmarker";
 
 const events = [
 	"away",
@@ -64,7 +66,18 @@ const events = [
 	"welcome",
 	"whois",
 	"standard-reply",
+	"chathistory",
+	"readmarker",
+	"redact",
+	"rename",
 ];
+
+type MoreResponse = {
+	chan: number;
+	messages: Msg[];
+	totalMessages: number;
+	serverHistoryExhausted?: boolean;
+};
 
 type ClientPushSubscription = {
 	endpoint: string;
@@ -650,7 +663,9 @@ class Client {
 		);
 	}
 
-	more(data) {
+	// Returns null when there is nothing to send now; a page fetched from the IRC
+	// server's history is handed to `later` once it arrives.
+	more(data, later?: (history: MoreResponse) => void) {
 		const client = this;
 		const target = client.find(data.target);
 
@@ -667,6 +682,22 @@ class Client {
 			index = chan.messages.length;
 		} else {
 			index = chan.messages.findIndex((val) => val.id === data.lastId);
+		}
+
+		// Everything we hold is already shown, so page back on the server
+		if (
+			index === 0 &&
+			later &&
+			requestOlderHistory(target.network, chan, (older, exhausted) =>
+				later({
+					chan: chan.id,
+					messages: older,
+					totalMessages: chan.messages.length,
+					serverHistoryExhausted: exhausted,
+				})
+			)
+		) {
+			return null;
 		}
 
 		// If requested id is not found, an empty array will be sent
@@ -892,6 +923,13 @@ class Client {
 			this.attachedClients[socketId] ||
 			({} as Record<string, typeof this.attachedClients[0]>);
 
+		// The window being left was read up to now
+		const previous = this.find(attachedClient.openChannel);
+
+		if (previous) {
+			markRead(previous.network, previous.chan);
+		}
+
 		// Opening a window like settings
 		if (target === null) {
 			attachedClient.openChannel = -1;
@@ -904,6 +942,7 @@ class Client {
 			return;
 		}
 
+		markRead(targetNetChan.network, targetNetChan.chan);
 		targetNetChan.chan.unread = 0;
 		targetNetChan.chan.highlight = 0;
 

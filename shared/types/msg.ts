@@ -108,4 +108,6 @@ export type SharedMsg = {
 	replyToNick?: string;
 	replyToText?: string;
 	multiline?: boolean;
+	// Deleted by its author or an operator (draft/message-redaction)
+	redacted?: boolean;
 };

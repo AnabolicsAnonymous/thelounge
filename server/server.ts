@@ -635,7 +635,7 @@ function initializeClient(
 
 	socket.on("more", (data) => {
 		if (_.isPlainObject(data)) {
-			const history = client.more(data);
+			const history = client.more(data, (older) => socket.emit("more", older));
 
 			if (history !== null) {
 				socket.emit("more", history);

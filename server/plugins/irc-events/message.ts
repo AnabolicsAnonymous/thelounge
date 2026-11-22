@@ -6,7 +6,8 @@ import Chan from "../../models/chan";
 import User from "../../models/user";
 import {MessageType} from "../../../shared/types/msg";
 import {ChanType} from "../../../shared/types/chan";
-import {MessageEventArgs} from "irc-framework";
+import {BatchInfo, MessageEventArgs} from "irc-framework";
+import {collectOlderHistory, isKnownHistory} from "./chathistory";
 
 const nickRegExp = /(?:\x03[0-9]{1,2}(?:,[0-9]{1,2})?)?([\p{Letter}\p{Number}_[\]\\`^{|}-]+)/gu;
 
@@ -28,6 +29,7 @@ type HandleInput = {
 	/** https://ircv3.net/specs/client-tags/reply */
 	replyTo?: string;
 	multiline?: boolean;
+	batch?: BatchInfo;
 };
 
 function convertForHandle(type: MessageType, data: MessageEventArgs): HandleInput {
@@ -145,6 +147,18 @@ export default <IrcEventHandler>function (irc, network) {
 
 			from = chan.getUser(data.nick);
 
+			// Replayed history overlaps what we already hold (on-join playback,
+			// a gap fill whose start we already had, a reconnecting bouncer)
+			// Ergo renders joins and parts as HistServ messages for clients without
+			// draft/event-playback; the live events are already shown.
+			if (
+				data.batch?.type === "chathistory" &&
+				((data.msgid && isKnownHistory(chan, data.msgid)) || data.nick === "HistServ")
+			) {
+				collectOlderHistory(chan, null);
+				return;
+			}
+
 			// Query messages (unless self or muted) always highlight
 			if (chan.type === ChanType.QUERY) {
 				highlight = !self;
@@ -154,8 +168,10 @@ export default <IrcEventHandler>function (irc, network) {
 		}
 
 		// https://ircv3.net/specs/extensions/bot-mode
-		if (data.tags && "bot" in data.tags) {
+		if (data.tags && "bot" in data.tags && !from.isBot) {
 			from.isBot = true;
+			// Refresh the user list, which shows the bot marker
+			client.emit("users", {chan: chan.id});
 		}
 
 		// msg is constructed down here because `from` is being copied in the constructor
@@ -222,6 +238,10 @@ export default <IrcEventHandler>function (irc, network) {
 			if (chan.findUser(match[1])) {
 				msg.users.push(match[1]);
 			}
+		}
+
+		if (data.batch?.type === "chathistory" && collectOlderHistory(chan, msg)) {
+			return;
 		}
 
 		// No prefetch URLs unless are simple MESSAGE or ACTION types

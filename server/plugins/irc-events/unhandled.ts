@@ -3,10 +3,17 @@ import {IrcEventHandler} from "../../client";
 import Msg from "../../models/msg";
 import {MessageType} from "../../../shared/types/msg";
 
+// Handled by their own plugins
+const HANDLED = new Set(["MARKREAD", "REDACT", "RENAME", "REGISTER", "VERIFY"]);
+
 export default <IrcEventHandler>function (irc, network) {
 	const client = this;
 
 	irc.on("unknown command", function (command) {
+		if (HANDLED.has(command.command)) {
+			return;
+		}
+
 		let target = network.getLobby();
 
 		// Do not display users own name

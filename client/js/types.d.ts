@@ -19,6 +19,8 @@ export type ClientMessage = SharedMsg;
 
 type ClientChan = Omit<SharedChan, "messages"> & {
 	moreHistoryAvailable: boolean;
+	// The IRC server answered a history page with less than a full page
+	serverHistoryExhausted?: boolean;
 	editTopic: boolean;
 	messages: ClientMessage[];
 

@@ -52,6 +52,11 @@ describe("IRC events with missing parameters", function () {
 		});
 	}
 
+	it("should not open a window for someone else joining an unknown channel", function () {
+		irc.emit("join", {nick: "x", channel: "#elsewhere", time: Date.now()});
+		expect(network.channels).to.have.lengthOf(2);
+	});
+
 	it("should not rename anything on NICK without a new nick", function () {
 		network.setNick("me");
 		irc.emit("nick", {nick: "me"});

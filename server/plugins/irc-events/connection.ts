@@ -283,12 +283,27 @@ export default <IrcEventHandler>function (irc, network) {
 				| undefined) ?? [];
 		network.serverOptions.MONITOR = parseMonitorLimit(data.options.MONITOR);
 		syncMonitorList();
+		sendOptions();
+	});
+
+	// cap-notify: features follow CAP NEW / CAP DEL while connected
+	irc.on("cap ack", sendOptions);
+	irc.on("cap del", sendOptions);
+
+	irc.on("socket close", function () {
+		network.serverOptions.chathistory = false;
+		network.serverOptions.redaction = false;
+	});
+
+	function sendOptions() {
+		network.serverOptions.chathistory = irc.network.cap.isEnabled("draft/chathistory");
+		network.serverOptions.redaction = irc.network.cap.isEnabled("draft/message-redaction");
 
 		client.emit("network:options", {
 			network: network.uuid,
 			serverOptions: network.serverOptions,
 		});
-	});
+	}
 
 	function sendStatus() {
 		const status = network.getNetworkStatus();
