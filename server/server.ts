@@ -282,10 +282,10 @@ export default async function (
 
 			log.info("Exiting...");
 
-			// Armed before anything is awaited. quit() now waits on the message
-			// stores closing, and mariadb's acquireTimeout is 120s, so a stalled
-			// database would otherwise stretch a bounded 3s shutdown into minutes.
-			suicideTimeout = setTimeout(() => process.exit(1), 3000);
+			// Armed before anything is awaited, so a stalled database cannot hold
+			// the process for mariadb's 120s acquireTimeout. Long enough for the
+			// stores to finish queued writes, and inside Docker's 1 minute grace.
+			suicideTimeout = setTimeout(() => process.exit(1), 45 * 1000);
 
 			// Close all client and IRC connections. Awaited, not fired and
 			// forgotten: quit() flushes buffered writes to disk and ends the
@@ -590,6 +590,25 @@ function initializeClient(
 			return;
 		}
 
+		const nick = irc.user.nick;
+
+		// Over a cap, everyone else would drop it, so it is not sent. The browser
+		// already shows it, hence the removal.
+		if (
+			chan.applyReaction(data.msgid, nick, data.reaction, Boolean(data.remove)) === "refused"
+		) {
+			client.emit("reaction", {
+				network: network.uuid,
+				chan: chan.id,
+				target: data.msgid,
+				nick,
+				reaction: data.reaction,
+				removed: true,
+				time: Date.now(),
+			});
+			return;
+		}
+
 		// +reply is mandatory for a reaction: it names the message being reacted
 		// to. The spec forbids sending react and unreact together, so it is one or
 		// the other.
@@ -603,7 +622,6 @@ function initializeClient(
 		// TAGMSG, so relying on the round trip means your own reactions are never
 		// stored and disappear on the next history load. The storage writes are
 		// idempotent, so an echo that does arrive changes nothing.
-		const nick = irc.user.nick;
 		const provider = client.messageProvider;
 
 		if (provider) {
@@ -618,8 +636,6 @@ function initializeClient(
 
 			stored.catch((e: any) => log.error(`Failed to store reaction: ${String(e)}`));
 		}
-
-		chan.applyReaction(data.msgid, nick, data.reaction, Boolean(data.remove));
 
 		// Tell this user's other sessions, so a second tab or device stays in step.
 		client.emit("reaction", {

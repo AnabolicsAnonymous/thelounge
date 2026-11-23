@@ -11,6 +11,9 @@ import Config from "../../config";
 // close() is per storage and the last one out ends the pools.
 export type Pools = {read: mariadb.Pool; write: mariadb.Pool};
 
+// On top of connectionLimit, which is all for reads. Inserts are single rows.
+export const WRITE_CONNECTIONS = 2;
+
 let pools: Pools | undefined;
 let refCount = 0;
 let setupPromise: Promise<void> | undefined;
@@ -37,14 +40,10 @@ function createPool(connectionLimit: number, acquireTimeout: number) {
 
 export function acquirePools(): Pools {
 	if (!pools) {
-		const limit = Math.max(2, Config.values.mariadb.connectionLimit);
-		const writers = Math.max(1, Math.floor(limit / 2));
-
+		// Waiting out a stalled server beats losing a write or a history load.
 		pools = {
-			// A failed write is a lost message, so wait out a stalled server.
-			write: createPool(writers, 120000),
-			// A read nobody is waiting for any more is worth less than a free slot.
-			read: createPool(limit - writers, 30000),
+			write: createPool(WRITE_CONNECTIONS, 120000),
+			read: createPool(Math.max(1, Config.values.mariadb.connectionLimit), 120000),
 		};
 	}
 

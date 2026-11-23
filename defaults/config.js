@@ -325,9 +325,11 @@ module.exports = {
 	// - `port`: port the server listens on.
 	// - `user`, `password`: credentials to connect with.
 	// - `database`: database (schema) that holds the message tables.
-	// - `connectionLimit`: maximum pooled connections held open. The pool is
-	//   process-wide, so this is a budget shared by every user rather than a
-	//   per-user allowance — a busy multi-user instance may want it raised.
+	// - `connectionLimit`: maximum pooled connections for reading history and
+	//   searching. Writes get 2 more of their own, so at most `connectionLimit`
+	//   + 2 connections are open in total. The pool is process-wide, so this is
+	//   a budget shared by every user rather than a per-user allowance — a busy
+	//   multi-user instance may want it raised.
 	// - `ssl`: set to `true` to require TLS using the system CA store, or an
 	//   object of Node TLS options. Omit to connect without TLS.
 	mariadb: {

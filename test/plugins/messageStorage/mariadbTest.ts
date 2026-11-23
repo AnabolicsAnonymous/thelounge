@@ -6,7 +6,9 @@ import {DatabaseSync} from "node:sqlite";
 import {expect} from "chai";
 import {afterAll, beforeAll, describe, it} from "vitest";
 import mariadb from "mariadb";
+import sinon from "ts-sinon";
 
+import log from "../../../server/log";
 import Config from "../../../server/config";
 import Msg from "../../../server/models/msg";
 import Network from "../../../server/models/network";
@@ -155,6 +157,169 @@ describe.skipIf(!enabled)("MariaDB schema upgrade", function () {
 			await conn.end();
 		}
 	});
+
+	async function identityColumns(conn: mariadb.Connection) {
+		return (await conn.query(
+			"SELECT CONCAT(table_name, '.', column_name, ' ', collation_name, ' ', " +
+				"character_maximum_length) AS c FROM information_schema.columns " +
+				"WHERE table_schema = DATABASE() AND table_name IN ('messages', 'reactions') " +
+				"AND column_name IN ('user', 'channel', 'nick') ORDER BY 1"
+		)) as {c: string}[];
+	}
+
+	it("finishes an upgrade that was stopped between the two tables", async function () {
+		const conn = await mariadb.createConnection(testConfig);
+
+		try {
+			for (const stmt of v1) {
+				await conn.query(stmt);
+			}
+
+			// What a process killed right after the first ALTER leaves behind.
+			await conn.query(
+				"ALTER TABLE messages MODIFY user VARCHAR(191) COLLATE utf8mb4_nopad_bin NOT NULL, " +
+					"MODIFY network CHAR(36) COLLATE utf8mb4_nopad_bin NOT NULL, " +
+					"MODIFY channel VARCHAR(191) COLLATE utf8mb4_nopad_bin NOT NULL, " +
+					"MODIFY msgid VARCHAR(191) COLLATE utf8mb4_nopad_bin NULL, ALGORITHM=COPY"
+			);
+
+			Config.values.mariadb = testConfig;
+			const s = new MariaDbMessageStorage("upgrader");
+			s.enable();
+			await s.close();
+
+			expect((await identityColumns(conn)).map((r) => r.c)).to.deep.equal([
+				"messages.channel utf8mb4_nopad_bin 191",
+				"messages.user utf8mb4_nopad_bin 191",
+				"reactions.channel utf8mb4_nopad_bin 191",
+				"reactions.nick utf8mb4_nopad_bin 64",
+				"reactions.user utf8mb4_nopad_bin 191",
+			]);
+		} finally {
+			await conn.end();
+		}
+	});
+
+	it("keeps working on version 1 tables too large to upgrade at startup", async function () {
+		const conn = await mariadb.createConnection(testConfig);
+		const warnStub = sinon.stub(log, "warn");
+		const errorStub = sinon.stub(log, "error");
+		const original = MariaDbMessageStorage.autoUpgradeMaxRows;
+		MariaDbMessageStorage.autoUpgradeMaxRows = 0;
+		const chan = {name: "#Old"} as Chan;
+		const long = {name: "#" + "l".repeat(250)} as Chan;
+		const n = {uuid: net} as Network;
+		const s = new MariaDbMessageStorage("upgrader");
+
+		try {
+			for (const stmt of v1) {
+				await conn.query(stmt);
+			}
+
+			Config.values.mariadb = testConfig;
+			s.enable();
+			let id = 0;
+			const msg = (text: string, time: number) =>
+				new Msg({
+					type: MessageType.MESSAGE,
+					text,
+					time: new Date(time),
+					msgid: text,
+				} as any);
+
+			await s.index(n, chan, msg("old layout", 1));
+			await s.index(n, long, msg("long name", 2));
+			expect((await s.getMessages(n, chan, () => id++)).map((m) => m.text)).to.deep.equal([
+				"old layout",
+			]);
+			expect((await s.getMessages(n, long, () => id++)).map((m) => m.text)).to.deep.equal([
+				"long name",
+			]);
+			const found = await s.search({
+				searchTerm: "layout",
+				networkUuid: net,
+				channelName: "#old",
+				offset: 0,
+			});
+			expect(found.results).to.have.lengthOf(1);
+			expect(
+				await s.getMessagesAround(n, chan, {msgid: "old layout"}, 5, 5, () => id++)
+			).to.have.lengthOf(1);
+
+			await s.addReaction(n, chan, {target: "old layout", reaction: "+", nick: "x", time: 1});
+			expect(
+				(await s.getReactions(n, chan, ["old layout"])).get("old layout")
+			).to.have.lengthOf(1);
+			await s.removeReaction(n, chan, "old layout", "X", "+");
+			expect((await s.getReactions(n, chan, ["old layout"])).size).to.equal(0);
+
+			// Too long for the version 1 reactions table: logged, not thrown.
+			await s.addReaction(n, long, {target: "long name", reaction: "+", nick: "x", time: 1});
+			expect(errorStub.called).to.be.true;
+			expect(
+				await s.deleteMessages({olderThanDays: 0, messageTypes: null, limit: -1})
+			).to.equal(2);
+			await s.deleteChannel(n, chan);
+
+			expect(warnStub.args.map((a) => String(a[0])).join("\n")).to.include(
+				"thelounge storage upgrade"
+			);
+			const version = (await conn.query(
+				"SELECT value FROM options WHERE name = 'schema_version'"
+			)) as {value: string}[];
+			expect(version[0].value).to.equal("1");
+		} finally {
+			await s.close();
+			MariaDbMessageStorage.autoUpgradeMaxRows = original;
+			warnStub.restore();
+			errorStub.restore();
+			await conn.end();
+		}
+	});
+
+	it("upgrades with `thelounge storage upgrade`", async function () {
+		const conn = await mariadb.createConnection(testConfig);
+		const upgradeHome = fs.mkdtempSync(path.join(os.tmpdir(), "lounge-upgrade-"));
+
+		try {
+			for (const stmt of v1) {
+				await conn.query(stmt);
+			}
+
+			fs.writeFileSync(
+				path.join(upgradeHome, "config.js"),
+				`module.exports = ${JSON.stringify({
+					messageStorage: ["mariadb"],
+					mariadb: testConfig,
+				})};`
+			);
+			const res = await new Promise<{code: number | null; out: string}>((resolve) => {
+				const child = spawn(
+					process.execPath,
+					["--import", "tsx", path.resolve("server", "index.ts"), "storage", "upgrade"],
+					{env: {...process.env, THELOUNGE_HOME: upgradeHome}}
+				);
+				let out = "";
+				child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString()));
+				child.stderr.on("data", (chunk: Buffer) => (out += chunk.toString()));
+				child.on("close", (code) => resolve({code, out}));
+			});
+
+			expect(res.code, res.out).to.equal(0);
+			expect(res.out).to.include("reactions upgraded in");
+			expect(res.out).to.match(/Done in [\d.]+s/);
+			expect((await identityColumns(conn)).map((r) => r.c)).to.include(
+				"reactions.user utf8mb4_nopad_bin 191"
+			);
+			const version = (await conn.query(
+				"SELECT value FROM options WHERE name = 'schema_version'"
+			)) as {value: string}[];
+			expect(version[0].value).to.equal("2");
+		} finally {
+			fs.rmSync(upgradeHome, {recursive: true, force: true});
+			await conn.end();
+		}
+	}, 60000);
 });
 
 describe.skipIf(!enabled)("MariaDbMessageStorage", function () {
@@ -326,6 +491,31 @@ describe.skipIf(!enabled)("MariaDbMessageStorage", function () {
 		let id = 0;
 		const messages = await store.getMessages(network, channel, () => id++);
 		expect(messages).to.be.empty;
+	});
+
+	it("finishes queued writes before closing", async function () {
+		const s = await freshStore("drainer");
+		const chan = {name: "#drain"} as Chan;
+		await s.deleteChannel(network, chan);
+		const writes = Array.from({length: 40}, (_, i) =>
+			s.index(network, chan, message(`queued ${i}`, 50000 + i))
+		);
+		writes.push(s.addReaction(network, chan, {target: "q", reaction: "+", nick: "x", time: 1}));
+		await s.close();
+
+		const failed = (await Promise.allSettled(writes)).filter((r) => r.status === "rejected");
+		expect(failed).to.be.empty;
+
+		const check = await freshStore("drainer");
+
+		try {
+			let id = 0;
+			expect(await check.getMessages(network, chan, () => id++)).to.have.lengthOf(40);
+			expect((await check.getReactions(network, chan, ["q"])).get("q")).to.have.lengthOf(1);
+		} finally {
+			await check.deleteChannel(network, chan);
+			await check.close();
+		}
 	});
 
 	it("closes cleanly", async function () {
@@ -550,6 +740,9 @@ describe.skipIf(!enabled)("MariaDbMessageStorage integrity", function () {
 		}
 
 		try {
+			expect(held, "reads get the whole connectionLimit").to.have.lengthOf(
+				testConfig.connectionLimit
+			);
 			const stored = await Promise.race([
 				store.index(network, chan, message("still stored", 12)).then(() => true),
 				new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
@@ -748,7 +941,7 @@ describe.skipIf(!enabled)("migrate-sqlite-to-mariadb", function () {
 		fs.mkdirSync(logs, {recursive: true});
 		fs.writeFileSync(
 			path.join(home, "config.js"),
-			`module.exports = ${JSON.stringify({
+			`// messageStorage: ["sqlite"],\nmodule.exports = ${JSON.stringify({
 				messageStorage: ["sqlite", "text"],
 				mariadb: dbConfig,
 			})};`
@@ -781,21 +974,23 @@ describe.skipIf(!enabled)("migrate-sqlite-to-mariadb", function () {
 		expected = sourceRows(stock);
 		expect(expected).to.have.lengthOf(3000);
 
-		const first = await run([
-			"--sqlite",
-			stock,
-			"--user",
-			"mig_full",
-			"--batch",
-			"500",
-			"--update-config",
-		]);
+		const first = await run(["--sqlite", stock, "--user", "mig_full", "--batch", "500"]);
 		expect(first.code, first.out).to.equal(0);
 		expect(first.out).to.include("verified, all");
-		expect(fs.readFileSync(path.join(home, "config.js"), "utf8")).to.include(
-			'"messageStorage":["mariadb", "text"]'
-		);
 		expect(await destRows("mig_full")).to.deep.equal(expected);
+
+		// One user copied says nothing about the others.
+		const oneUser = await run(["--sqlite", stock, "--user", "mig_full", "--update-config"]);
+		expect(oneUser.code, oneUser.out).to.equal(1);
+		expect(fs.readFileSync(path.join(home, "config.js"), "utf8")).to.include(
+			'"messageStorage":["sqlite","text"]'
+		);
+
+		const everyone = await run(["--update-config"]);
+		expect(everyone.code, everyone.out).to.equal(0);
+		const config = fs.readFileSync(path.join(home, "config.js"), "utf8");
+		expect(config).to.include('"messageStorage":["mariadb", "text"]');
+		expect(config).to.include('// messageStorage: ["sqlite"],');
 
 		const again = await run(["--sqlite", stock, "--user", "mig_full"]);
 		expect(again.code, again.out).to.equal(0);
