@@ -373,14 +373,19 @@ class Chan {
 	}
 
 	// Keep the in-memory copy of a message in step with a reaction; a browser that
-	// reconnects is served this array, not storage. Returns false when the
-	// reaction was refused (unknown message, or over a cap) and must not be
-	// relayed or stored.
-	applyReaction(target: string, nick: string, reaction: string, removed: boolean): boolean {
+	// reconnects is served this array, not storage. "refused" means over a cap:
+	// not to be relayed or stored. "unloaded" means the message is not in memory;
+	// storage enforces the caps for those itself.
+	applyReaction(
+		target: string,
+		nick: string,
+		reaction: string,
+		removed: boolean
+	): "applied" | "unloaded" | "refused" {
 		const message = this.messages.find((m) => m.msgid === target);
 
 		if (!message) {
-			return false;
+			return "unloaded";
 		}
 
 		if (!message.reactions) {
@@ -399,11 +404,11 @@ class Chan {
 				message.reactions.splice(index, 1);
 			}
 
-			return true;
+			return "applied";
 		}
 
 		if (index !== -1) {
-			return true;
+			return "applied";
 		}
 
 		if (
@@ -411,11 +416,11 @@ class Chan {
 			message.reactions.filter((r) => r.nick.toLowerCase() === folded).length >=
 				MAX_REACTIONS_PER_NICK_PER_MESSAGE
 		) {
-			return false;
+			return "refused";
 		}
 
 		message.reactions.push({target, reaction, nick, time: Date.now()});
-		return true;
+		return "applied";
 	}
 
 	isLoggable() {

@@ -11,15 +11,16 @@ describe("Chan.applyReaction", function () {
 		return chan;
 	}
 
-	it("refuses a reaction to a message it does not hold", function () {
+	it("tells a message it does not hold apart from a refused reaction", function () {
 		const chan = channelWith("m");
-		expect(chan.applyReaction("unknown", "bob", "+", false)).to.equal(false);
+		expect(chan.applyReaction("unknown", "bob", "+", false)).to.equal("unloaded");
+		expect(chan.applyReaction("unknown", "bob", "+", true)).to.equal("unloaded");
 	});
 
 	it("accepts a reaction and treats a repeat in another case as the same one", function () {
 		const chan = channelWith("m");
-		expect(chan.applyReaction("m", "Bob", "+", false)).to.equal(true);
-		expect(chan.applyReaction("m", "bob", "+", false)).to.equal(true);
+		expect(chan.applyReaction("m", "Bob", "+", false)).to.equal("applied");
+		expect(chan.applyReaction("m", "bob", "+", false)).to.equal("applied");
 		expect(chan.messages[0].reactions).to.have.lengthOf(1);
 	});
 
@@ -28,7 +29,7 @@ describe("Chan.applyReaction", function () {
 		let accepted = 0;
 
 		for (let i = 0; i < 100; i++) {
-			if (chan.applyReaction("m", `n${i % 50}`, `r${i}`, false)) {
+			if (chan.applyReaction("m", `n${i % 50}`, `r${i}`, false) === "applied") {
 				accepted++;
 			}
 		}
@@ -48,7 +49,7 @@ describe("Chan.applyReaction", function () {
 	it("always accepts a removal of a message it holds", function () {
 		const chan = channelWith("m");
 		chan.applyReaction("m", "bob", "+", false);
-		expect(chan.applyReaction("m", "BOB", "+", true)).to.equal(true);
+		expect(chan.applyReaction("m", "BOB", "+", true)).to.equal("applied");
 		expect(chan.messages[0].reactions).to.have.lengthOf(0);
 	});
 });

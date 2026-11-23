@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import mariadb from "mariadb";
 import log from "../log";
 import {Command} from "commander";
 import ClientManager from "../clientManager";
@@ -12,6 +13,7 @@ import {
 	MigrationJob,
 	MigrationRefused,
 } from "../plugins/messageStorage/migrateToMariadb";
+import {currentSchemaVersion, ensureSchema} from "../plugins/messageStorage/mariadbSchema";
 
 const program = new Command("storage").description(
 	"various utilities related to the message storage"
@@ -39,6 +41,17 @@ program
 				process.exitCode = 1;
 			}
 		);
+	});
+
+program
+	.command("upgrade")
+	.description("Upgrade the MariaDB message tables to the current schema; stop The Lounge first")
+	.on("--help", Utils.extraHelp)
+	.action(function () {
+		runSchemaUpgrade().catch((err: any) => {
+			log.error(`Failed: ${err?.sqlMessage ?? err?.message ?? String(err)}`);
+			process.exitCode = 1;
+		});
 	});
 
 program
@@ -172,6 +185,31 @@ async function cleanUser(manager: ClientManager, user: string) {
 	log.info(`cleaning messages for ${user} has been successful`);
 }
 
+async function runSchemaUpgrade() {
+	const cfg = Config.values.mariadb;
+	const conn = await mariadb.createConnection({
+		host: cfg.host,
+		port: cfg.port,
+		user: cfg.user,
+		password: cfg.password,
+		database: cfg.database,
+		ssl: cfg.ssl,
+	});
+	const started = Date.now();
+
+	try {
+		log.info(`Upgrading the message tables in ${cfg.database} on ${cfg.host}...`);
+		await ensureSchema(conn, {fullText: true, log: (line) => log.info(line)});
+	} finally {
+		await conn.end();
+	}
+
+	log.info(
+		`Done in ${((Date.now() - started) / 1000).toFixed(1)}s: ` +
+			`the schema is version ${currentSchemaVersion}.`
+	);
+}
+
 // Exit status: 0 done, 1 failed or refused, 2 done but unreadable rows were
 // skipped (listed in the output), 130 interrupted.
 async function runMariaDbMigration(user: string | undefined, options: Record<string, any>) {
@@ -179,6 +217,13 @@ async function runMariaDbMigration(user: string | undefined, options: Record<str
 
 	if (!Number.isInteger(batch) || batch < 1) {
 		throw new Error("--batch must be a positive integer");
+	}
+
+	if (user && options.updateConfig) {
+		throw new MigrationRefused(
+			"--update-config switches every user to MariaDB, so it needs every user copied: " +
+				"run it without a user name"
+		);
 	}
 
 	const logs = Config.getUserLogsPath();
@@ -244,9 +289,13 @@ async function runMariaDbMigration(user: string | undefined, options: Record<str
 
 	if (result === "skipped") {
 		log.warn("Done, but some unreadable rows were skipped (listed above).");
+
+		if (options.updateConfig) {
+			log.warn("Not changing config.js: not every message was copied.");
+		}
 	}
 
-	switchConfig(Boolean(options.updateConfig));
+	switchConfig(Boolean(options.updateConfig) && result === "done");
 	return result === "skipped" ? 2 : 0;
 }
 
@@ -265,14 +314,19 @@ function switchConfig(update: boolean) {
 	const list = JSON.stringify(wanted).replace(/,/g, ", ");
 	const line = `messageStorage: ${list},`;
 	const file = Config.getConfigPath();
-	// The key may be bare or quoted; only the array after it is replaced.
-	const pattern = /((["']?)messageStorage\2\s*:\s*)\[[^\]]*\]/;
+	// The key may be bare or quoted, but not inside a // comment; only the array
+	// after it is replaced.
+	const pattern = /(?<!\/\/[^\n]*)((["']?)messageStorage\2\s*:\s*)\[[^\]]*\]/;
 
 	if (update && fs.existsSync(file)) {
 		const text = fs.readFileSync(file, "utf8");
 
 		if (pattern.test(text)) {
-			fs.writeFileSync(file, text.replace(pattern, `$1${list}`));
+			// A crash mid-write must not leave a truncated config.js behind.
+			const temp = `${file}.${process.pid}.tmp`;
+			fs.writeFileSync(temp, text.replace(pattern, `$1${list}`));
+			fs.chmodSync(temp, fs.statSync(file).mode & 0o7777);
+			fs.renameSync(temp, file);
 			log.info(`Done. config.js now says: ${line} Restart The Lounge to use MariaDB.`);
 			return;
 		}

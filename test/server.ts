@@ -10,6 +10,9 @@ import sinon from "ts-sinon";
 import ClientManager from "../server/clientManager";
 import Client from "../server/client";
 import Helper from "../server/helper";
+import Chan from "../server/models/chan";
+import Msg from "../server/models/msg";
+import {ChanType} from "../shared/types/chan";
 
 describe("Server", function () {
 	let server: import("http").Server;
@@ -304,6 +307,50 @@ describe("Server", function () {
 					});
 				}));
 		}
+
+		it("should not send a reaction over the per-nick cap", () =>
+			new Promise<void>((resolve) => {
+				const sent: Record<string, string>[] = [];
+				const chan = new Chan({name: "#caps", type: ChanType.CHANNEL});
+				chan.messages = [new Msg({text: "hi", msgid: "m"} as any)];
+				const network = {
+					uuid: "caps-net",
+					channels: [chan],
+					serverOptions: {},
+					irc: {
+						network: {cap: {isEnabled: () => true}},
+						user: {nick: "me"},
+						tagmsg: (_target: string, tags: Record<string, string>) => sent.push(tags),
+					},
+				};
+				let events = 0;
+
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+				socket.on("init", () => {
+					probe!.networks.push(network as any);
+
+					for (let i = 0; i < 9; i++) {
+						socket.emit("reaction:send", {
+							target: chan.id,
+							msgid: "m",
+							reaction: `r${i}`,
+						});
+					}
+				});
+				socket.on("reaction", (data) => {
+					if (++events < 9) {
+						return;
+					}
+
+					probe!.networks.splice(probe!.networks.indexOf(network as any), 1);
+					expect(sent).to.have.lengthOf(8);
+					expect(data.reaction).to.equal("r8");
+					expect(data.removed).to.be.true;
+					resolve();
+				});
+			}));
 
 		it("should sign other sessions out on a password change", () =>
 			new Promise<void>((resolve) => {

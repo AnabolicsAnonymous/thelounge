@@ -14,6 +14,7 @@ import Network from "../../models/network";
 import {SearchQuery, SearchResponse} from "../../../shared/types/storage";
 import {acquirePools, releasePools, setupOnce, Pools} from "./mariadbPool";
 import {
+	AUTO_UPGRADE_MAX_ROWS,
 	channelKey,
 	ensureSchema,
 	fitsChars,
@@ -53,6 +54,7 @@ const STATEMENT_TIMEOUT_PREFIX = statementTimeout(SEARCH_TIMEOUT_SECONDS);
 const CONTEXT_TIMEOUT_PREFIX = statementTimeout(CONTEXT_TIMEOUT_SECONDS);
 
 const ER_STATEMENT_TIMEOUT = 1969;
+const ER_DATA_TOO_LONG = 1406;
 
 // InnoDB cannot evaluate MATCH without a FULLTEXT index; it errors instead.
 const ER_FT_MATCHING_KEY_NOT_FOUND = 1191;
@@ -79,6 +81,10 @@ const UNLIMITED_DELETE_LIMIT = 100000000;
 // message's INSERT landed.
 const REACTION_ORPHAN_GRACE_MS = 60 * 1000;
 
+// How long close() waits for queued writes. The shutdown timer in server.ts
+// allows for it.
+export const WRITE_DRAIN_TIMEOUT_MS = 30 * 1000;
+
 type StoredMessageRow = {
 	id?: number;
 	msg: string;
@@ -96,6 +102,8 @@ type SearchResultRow = StoredMessageRow & {
 };
 
 class MariaDbMessageStorage implements SearchableMessageStorage {
+	static autoUpgradeMaxRows = AUTO_UPGRADE_MAX_ROWS;
+
 	isEnabled: boolean;
 	userName: string;
 	private pools?: Pools;
@@ -103,6 +111,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	// Separate from isEnabled: a failed setup leaves isEnabled false, but the
 	// pools still hold sockets to release.
 	private closed: boolean;
+	private pendingWrites = new Set<Promise<void>>();
 
 	constructor(userName: string) {
 		this.userName = userName;
@@ -131,7 +140,19 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		const conn = await this.pools!.write.getConnection();
 
 		try {
-			await ensureSchema(conn, {fullText: true, log: (line) => log.info(line)});
+			const {upgradePending} = await ensureSchema(conn, {
+				fullText: true,
+				log: (line) => log.info(line),
+				autoUpgradeMaxRows: MariaDbMessageStorage.autoUpgradeMaxRows,
+			});
+
+			if (upgradePending) {
+				log.warn(
+					"mariadb: the message tables are too large to upgrade to schema version 2 " +
+						"at startup. Message storage keeps working on the old layout. To upgrade, " +
+						"stop The Lounge in a maintenance window and run `thelounge storage upgrade`."
+				);
+			}
 
 			// Only a warning: rebuilding the index from boot would block every write
 			// for as long as it runs.
@@ -156,9 +177,18 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		}
 
 		this.closed = true;
-		this.isEnabled = false;
 
 		await this.ready.catch(() => undefined);
+
+		// Ending the pools would reject every write still waiting for a connection.
+		let timer: NodeJS.Timeout | undefined;
+		await Promise.race([
+			Promise.allSettled([...this.pendingWrites]),
+			new Promise((resolve) => (timer = setTimeout(resolve, WRITE_DRAIN_TIMEOUT_MS))),
+		]);
+		clearTimeout(timer);
+
+		this.isEnabled = false;
 
 		try {
 			await releasePools();
@@ -168,6 +198,15 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 
 		// "No new operations": one already running captured its pool in a local.
 		this.pools = undefined;
+	}
+
+	private track(write: Promise<void>) {
+		this.pendingWrites.add(write);
+		write.then(
+			() => this.pendingWrites.delete(write),
+			() => this.pendingWrites.delete(write)
+		);
+		return write;
 	}
 
 	// Resolves to the pools once ready, or undefined when the storage is off.
@@ -181,7 +220,11 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		return this.isEnabled ? this.pools : undefined;
 	}
 
-	async index(network: Network, channel: Chan, msg: Msg) {
+	index(network: Network, channel: Chan, msg: Msg) {
+		return this.track(this.insertMessage(network, channel, msg));
+	}
+
+	private async insertMessage(network: Network, channel: Chan, msg: Msg) {
 		const pools = await this.live();
 
 		if (!pools) {
@@ -536,7 +579,11 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 
 	// Stored only while the message is under both reaction caps, and only once
 	// per nick and emoji with the nick folded the way Chan.applyReaction folds it.
-	async addReaction(network: Network, channel: Channel, reaction: Reaction) {
+	addReaction(network: Network, channel: Channel, reaction: Reaction) {
+		return this.track(this.insertReaction(network, channel, reaction));
+	}
+
+	private async insertReaction(network: Network, channel: Channel, reaction: Reaction) {
 		const pools = await this.live();
 
 		if (!pools) {
@@ -554,34 +601,59 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		const forMessage =
 			"SELECT %s FROM reactions WHERE user = ? AND network = ? AND channel = ? AND target = ?";
 
-		await pools.write.query(
-			"INSERT INTO reactions (user, network, channel, target, nick, reaction, time) " +
-				"SELECT ?, ?, ?, ?, ?, ?, ? FROM DUAL WHERE " +
-				`NOT EXISTS (${forMessage.replace(
-					"%s",
-					"1"
-				)} AND LOWER(nick) = LOWER(?) AND reaction = ?) ` +
-				`AND (${forMessage.replace("%s", "COUNT(*)")}) < ? ` +
-				`AND (${forMessage.replace("%s", "COUNT(*)")} AND LOWER(nick) = LOWER(?)) < ? ` +
-				"ON DUPLICATE KEY UPDATE time = time",
-			[
-				...msg,
-				reaction.nick,
-				reaction.reaction,
-				reaction.time,
-				...msg,
-				reaction.nick,
-				reaction.reaction,
-				...msg,
-				MAX_REACTIONS_PER_MESSAGE,
-				...msg,
-				reaction.nick,
-				MAX_REACTIONS_PER_NICK_PER_MESSAGE,
-			]
-		);
+		await pools.write
+			.query(
+				"INSERT INTO reactions (user, network, channel, target, nick, reaction, time) " +
+					"SELECT ?, ?, ?, ?, ?, ?, ? FROM DUAL WHERE " +
+					`NOT EXISTS (${forMessage.replace(
+						"%s",
+						"1"
+					)} AND LOWER(nick) = LOWER(?) AND reaction = ?) ` +
+					`AND (${forMessage.replace("%s", "COUNT(*)")}) < ? ` +
+					`AND (${forMessage.replace(
+						"%s",
+						"COUNT(*)"
+					)} AND LOWER(nick) = LOWER(?)) < ? ` +
+					"ON DUPLICATE KEY UPDATE time = time",
+				[
+					...msg,
+					reaction.nick,
+					reaction.reaction,
+					reaction.time,
+					...msg,
+					reaction.nick,
+					reaction.reaction,
+					...msg,
+					MAX_REACTIONS_PER_MESSAGE,
+					...msg,
+					reaction.nick,
+					MAX_REACTIONS_PER_NICK_PER_MESSAGE,
+				]
+			)
+			.catch((e) => {
+				// Version 1 has narrower user and channel columns.
+				if (!isSqlErrno(e, ER_DATA_TOO_LONG)) {
+					throw e;
+				}
+
+				log.error(
+					`mariadb: not storing a reaction in ${channel.name}: a name is too long for ` +
+						"the old table layout; run `thelounge storage upgrade`"
+				);
+			});
 	}
 
-	async removeReaction(
+	removeReaction(
+		network: Network,
+		channel: Channel,
+		target: string,
+		nick: string,
+		reaction: string
+	) {
+		return this.track(this.deleteReaction(network, channel, target, nick, reaction));
+	}
+
+	private async deleteReaction(
 		network: Network,
 		channel: Channel,
 		target: string,

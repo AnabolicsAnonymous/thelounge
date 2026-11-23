@@ -62,12 +62,7 @@ export default <IrcEventHandler>function (irc, network) {
 		//
 		// Which spelling arrives is chosen by the *sending* client, not by our own
 		// ISUPPORT detection, so every spelling has to be accepted regardless of
-		// what this network advertises. That reasoning was already applied to the
-		// reply tag (and matches how message.ts reads it); react is a draft tag for
-		// exactly the same reason, so it gets the same treatment. Only inbound
-		// reactions depend on this: our own are applied optimistically in the
-		// browser and recorded by the "reaction:send" handler without ever being
-		// parsed here, so a spelling this misses is lost for other people only.
+		// what this network advertises, the same as the reply tag in message.ts.
 		const added = data.tags[REACTION_TAG] ?? data.tags["+react"];
 		const removed = data.tags[UNREACTION_TAG] ?? data.tags["+unreact"];
 
@@ -85,8 +80,7 @@ export default <IrcEventHandler>function (irc, network) {
 		// The target is remote input that ends up as a storage key, so it is
 		// bounded. Checked only once this is known to be a reaction, so the log
 		// below is not drowned out by the +typing TAGMSGs that arrive per keystroke
-		// and legitimately carry no reply tag. This drop used to be silent, which
-		// is why a rejected target looked identical to reactions never arriving.
+		// and legitimately carry no reply tag.
 		if (!isValidReactionTarget(reactedTo)) {
 			log.debug(
 				`Dropped a reaction from ${data.nick}: unusable +reply target ` +
@@ -95,9 +89,9 @@ export default <IrcEventHandler>function (irc, network) {
 			return;
 		}
 
-		// Reactions to messages that are not loaded, or past the per-message
-		// limit, are dropped so a peer cannot grow the store without bound.
-		if (!chan.applyReaction(reactedTo, data.nick, reaction, Boolean(removed))) {
+		// Past a per-message limit it is dropped, so a peer cannot grow the store
+		// without bound.
+		if (chan.applyReaction(reactedTo, data.nick, reaction, Boolean(removed)) === "refused") {
 			return;
 		}
 

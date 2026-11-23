@@ -61,21 +61,48 @@ const reactionsTable = `CREATE TABLE IF NOT EXISTS reactions (
 // COPY, not the default in-place rebuild: on MariaDB 11.8 an in-place rebuild
 // of a table with a FULLTEXT index, followed by a DELETE before any MATCH, leaves
 // every row inserted afterwards invisible to MATCH.
-const upgradeToV2 = [
-	`ALTER TABLE messages
+//
+// Each table is checked column by column, so an upgrade stopped between the two
+// ALTERs is finished on the next run.
+const upgradeToV2: {table: string; columns: [string, number][]; sql: string}[] = [
+	{
+		table: "messages",
+		columns: [
+			["user", 191],
+			["network", 36],
+			["channel", 191],
+			["msgid", 191],
+		],
+		sql: `ALTER TABLE messages
 		MODIFY user VARCHAR(191) ${ID} NOT NULL,
 		MODIFY network CHAR(36) ${ID} NOT NULL,
 		MODIFY channel VARCHAR(191) ${ID} NOT NULL,
 		MODIFY msgid VARCHAR(191) ${ID} NULL,
 		ALGORITHM=COPY`,
-	`ALTER TABLE reactions
+	},
+	{
+		table: "reactions",
+		columns: [
+			["user", 191],
+			["network", 36],
+			["channel", 191],
+			["target", 128],
+			["nick", 64],
+			["reaction", 32],
+		],
+		sql: `ALTER TABLE reactions
 		MODIFY user VARCHAR(191) ${ID} NOT NULL,
 		MODIFY network CHAR(36) ${ID} NOT NULL,
 		MODIFY channel VARCHAR(191) ${ID} NOT NULL,
 		MODIFY target VARCHAR(128) ${ID} NOT NULL,
 		MODIFY nick VARCHAR(64) ${ID} NOT NULL,
 		MODIFY reaction VARCHAR(32) ${ID} NOT NULL`,
+	},
 ];
+
+// The upgrade copies the whole table, during which writes wait. Past this many
+// rows boot leaves it to `thelounge storage upgrade` in a maintenance window.
+export const AUTO_UPGRADE_MAX_ROWS = 1000000;
 
 export const ADD_FULLTEXT = "ALTER TABLE messages ADD FULLTEXT KEY text_ft (text)";
 
@@ -98,13 +125,38 @@ export async function hasFullText(conn: Conn): Promise<boolean> {
 	return Number(rows[0].c) > 0;
 }
 
-// Creates the tables, or brings an existing version 1 schema up to date. The
-// upgrade rebuilds `messages`, which takes a while on a large table; writes
-// wait for it rather than fail.
+async function pendingUpgrades(conn: Conn) {
+	const rows = (await conn.query(
+		"SELECT table_name AS t, column_name AS c, collation_name AS coll, " +
+			"character_maximum_length AS len FROM information_schema.columns " +
+			"WHERE table_schema = DATABASE() AND table_name IN ('messages', 'reactions')"
+	)) as {t: string; c: string; coll: string | null; len: number | bigint}[];
+
+	return upgradeToV2.filter((step) =>
+		step.columns.some(([column, len]) => {
+			const found = rows.find((r) => r.t === step.table && r.c === column);
+			return found?.coll !== "utf8mb4_nopad_bin" || Number(found.len) < len;
+		})
+	);
+}
+
+async function estimatedRows(conn: Conn, table: string) {
+	const rows = (await conn.query(
+		"SELECT table_rows AS n FROM information_schema.tables " +
+			"WHERE table_schema = DATABASE() AND table_name = ?",
+		[table]
+	)) as {n: number | bigint | null}[];
+
+	return Number(rows[0]?.n ?? 0);
+}
+
+// Creates the tables, or brings an existing version 1 schema up to date. Steps
+// on a table of autoUpgradeMaxRows or more are skipped; the result says so, and
+// the code keeps working on the version 1 layout meanwhile.
 export async function ensureSchema(
 	conn: Conn,
-	opts: {fullText: boolean; log: (line: string) => void}
-) {
+	opts: {fullText: boolean; log: (line: string) => void; autoUpgradeMaxRows?: number}
+): Promise<{upgradePending: boolean}> {
 	await conn.query(optionsTable);
 
 	const version = await readSchemaVersion(conn);
@@ -119,22 +171,29 @@ export async function ensureSchema(
 	await conn.query(messagesTable(opts.fullText));
 	await conn.query(reactionsTable);
 
-	const collation = (await conn.query(
-		"SELECT collation_name AS c FROM information_schema.columns " +
-			"WHERE table_schema = DATABASE() AND table_name = 'messages' AND column_name = 'channel'"
-	)) as {c: string}[];
+	let upgradePending = false;
 
-	if (collation[0]?.c !== "utf8mb4_nopad_bin") {
-		opts.log(
-			"mariadb: upgrading the message tables to schema version 2 " +
-				"(exact channel and nick matching). This rebuilds the messages table and may take a while."
-		);
+	for (const step of await pendingUpgrades(conn)) {
+		const rows = await estimatedRows(conn, step.table);
 
-		for (const stmt of upgradeToV2) {
-			await conn.query(stmt);
+		if (opts.autoUpgradeMaxRows !== undefined && rows >= opts.autoUpgradeMaxRows) {
+			upgradePending = true;
+			continue;
 		}
 
-		opts.log("mariadb: schema upgrade finished");
+		opts.log(
+			`mariadb: upgrading the ${step.table} table (about ${rows} rows) to schema version 2 ` +
+				"(exact channel and nick matching). This rebuilds the table and may take a while."
+		);
+		const started = Date.now();
+		await conn.query(step.sql);
+		opts.log(
+			`mariadb: ${step.table} upgraded in ${((Date.now() - started) / 1000).toFixed(1)}s`
+		);
+	}
+
+	if (upgradePending) {
+		return {upgradePending};
 	}
 
 	await conn.query(
@@ -142,6 +201,8 @@ export async function ensureSchema(
 			"ON DUPLICATE KEY UPDATE value = VALUES(value)",
 		[String(currentSchemaVersion)]
 	);
+
+	return {upgradePending};
 }
 
 // The stored channel key: lowercased like the sqlite store, and kept within
