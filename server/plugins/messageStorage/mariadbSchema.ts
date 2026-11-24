@@ -2,7 +2,7 @@
 // the two cannot drift. Imports nothing from the server: scripts/tsconfig.json
 // includes this one file and would otherwise pull in the whole server.
 import crypto from "node:crypto";
-import type {Connection, PoolConnection} from "mariadb";
+import mariadb, {type Connection, type ConnectionConfig, type PoolConnection} from "mariadb";
 
 export const currentSchemaVersion = 2;
 
@@ -107,6 +107,22 @@ export const AUTO_UPGRADE_MAX_ROWS = 1000000;
 export const ADD_FULLTEXT = "ALTER TABLE messages ADD FULLTEXT KEY text_ft (text)";
 
 type Conn = Connection | PoolConnection;
+
+// One direct connection first: a pool reports a wrong password, port or host
+// alike as an acquire timeout, and only after it expires.
+export async function checkConnection(cfg: ConnectionConfig) {
+	try {
+		const conn = await mariadb.createConnection({...cfg, connectTimeout: 10000});
+		await conn.end();
+	} catch (e: any) {
+		throw new Error(
+			`cannot connect to MariaDB at ${String(cfg.host)}:${cfg.port ?? 3306} as ` +
+				`${String(cfg.user)}: ${
+					[e?.code, e?.sqlMessage || e?.message].filter(Boolean).join(": ") || String(e)
+				}`
+		);
+	}
+}
 
 export async function readSchemaVersion(conn: Conn): Promise<number | null> {
 	const rows = (await conn.query("SELECT value FROM options WHERE name = 'schema_version'")) as {

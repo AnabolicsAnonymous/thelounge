@@ -32,6 +32,67 @@ const testConfig = {
 	connectionLimit: 4,
 };
 
+// Shared by the version 1 and version 2 layouts.
+async function checkRedactAndRename(s: MariaDbMessageStorage, n: Network) {
+	let id = 0;
+	const nextID = () => id++;
+	const msg = (text: string, time: number, msgid: string) =>
+		new Msg({type: MessageType.MESSAGE, text, time: new Date(time), msgid} as any);
+	const search = async (searchTerm: string, channelName = "") =>
+		(await s.search({searchTerm, networkUuid: n.uuid, channelName, offset: 0})).results.map(
+			(m) => m.text
+		);
+	const redact = {name: "#Redact"} as Chan;
+	const oldChan = {name: "#OldName"} as Chan;
+	const newChan = {name: "#NewName"} as Chan;
+	const long = {name: "#" + "r".repeat(250)} as Chan;
+
+	try {
+		await s.index(n, redact, msg("keep this", 1, "ra"));
+		await s.index(n, redact, msg("classified words", 2, "rb"));
+		await s.redactMessage(n, redact, "rb");
+
+		expect(
+			(await s.getMessages(n, redact, nextID)).map((m) => [m.text, m.redacted])
+		).to.deep.equal([
+			["keep this", undefined],
+			["", true],
+		]);
+		expect(await search("classified")).to.be.empty;
+		expect(await search("classified", "#redact")).to.be.empty;
+		expect(
+			(await s.getMessagesAround(n, redact, {msgid: "rb"}, 1, 0, nextID)).map(
+				(m) => m.redacted
+			)
+		).to.deep.equal([undefined, true]);
+
+		await s.index(n, oldChan, msg("before rename", 3, "na"));
+		await s.index(n, newChan, msg("already there", 4, "nb"));
+		await s.addReaction(n, oldChan, {target: "na", reaction: "+", nick: "x", time: 1});
+		await s.addReaction(n, newChan, {target: "na", reaction: "+", nick: "x", time: 2});
+		await s.addReaction(n, oldChan, {target: "na", reaction: "-", nick: "x", time: 3});
+		await s.renameChannel(n, newChan, oldChan.name);
+
+		expect((await s.getMessages(n, newChan, nextID)).map((m) => m.text)).to.deep.equal([
+			"before rename",
+			"already there",
+		]);
+		expect(await s.getMessages(n, oldChan, nextID)).to.be.empty;
+		expect((await s.getReactions(n, newChan, ["na"])).get("na")).to.have.lengthOf(2);
+		expect((await s.getReactions(n, oldChan, ["na"])).size).to.equal(0);
+
+		await s.renameChannel(n, long, newChan.name);
+		expect((await s.getMessages(n, long, nextID)).map((m) => m.text)).to.deep.equal([
+			"before rename",
+			"already there",
+		]);
+	} finally {
+		for (const chan of [redact, oldChan, newChan, long]) {
+			await s.deleteChannel(n, chan);
+		}
+	}
+}
+
 describe("useFullText", function () {
 	it("uses fulltext once a token reaches the tokenizer minimum", function () {
 		expect(useFullText("release")).to.be.true;
@@ -260,6 +321,7 @@ describe.skipIf(!enabled)("MariaDB schema upgrade", function () {
 				await s.deleteMessages({olderThanDays: 0, messageTypes: null, limit: -1})
 			).to.equal(2);
 			await s.deleteChannel(n, chan);
+			await checkRedactAndRename(s, n);
 
 			expect(warnStub.args.map((a) => String(a[0])).join("\n")).to.include(
 				"thelounge storage upgrade"
@@ -274,6 +336,49 @@ describe.skipIf(!enabled)("MariaDB schema upgrade", function () {
 			warnStub.restore();
 			errorStub.restore();
 			await conn.end();
+		}
+	});
+
+	it("says MariaDB storage is off when it cannot connect, then picks it up", async function () {
+		const refused = Object.assign(new Error("connect ECONNREFUSED"), {code: "ECONNREFUSED"});
+		const connectStub = sinon.stub(mariadb, "createConnection");
+		connectStub.onFirstCall().rejects(refused);
+		connectStub.callThrough();
+		const errorStub = sinon.stub(log, "error");
+		const original = MariaDbMessageStorage.retryDelayMs;
+		MariaDbMessageStorage.retryDelayMs = 100;
+		Config.values.mariadb = testConfig;
+		const s = new MariaDbMessageStorage("upgrader");
+		const n = {uuid: net} as Network;
+		const chan = {name: "#later"} as Chan;
+
+		try {
+			s.enable();
+			let id = 0;
+			expect(await s.getMessages(n, chan, () => id++)).to.be.empty;
+			const logged = errorStub.args.map((a) => String(a[0])).join("\n");
+			expect(logged).to.include("ECONNREFUSED");
+			expect(logged).to.include("storage is OFF");
+			expect(logged).to.not.include(testConfig.password);
+
+			for (let i = 0; i < 100 && !s.isEnabled; i++) {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+
+			await s.index(
+				n,
+				chan,
+				new Msg({type: MessageType.MESSAGE, text: "back", time: new Date(1)} as any)
+			);
+			expect((await s.getMessages(n, chan, () => id++)).map((m) => m.text)).to.deep.equal([
+				"back",
+			]);
+			await s.deleteChannel(n, chan);
+		} finally {
+			await s.close();
+			MariaDbMessageStorage.retryDelayMs = original;
+			connectStub.restore();
+			errorStub.restore();
 		}
 	});
 
@@ -688,6 +793,10 @@ describe.skipIf(!enabled)("MariaDbMessageStorage integrity", function () {
 		}
 	});
 
+	it("redacts messages and renames channels", async function () {
+		await checkRedactAndRename(store, network);
+	});
+
 	it("finds a word prefix and short words in a network-wide search", async function () {
 		const chan = {name: "#search"} as Chan;
 		await store.deleteChannel(network, chan);
@@ -941,10 +1050,9 @@ describe.skipIf(!enabled)("migrate-sqlite-to-mariadb", function () {
 		fs.mkdirSync(logs, {recursive: true});
 		fs.writeFileSync(
 			path.join(home, "config.js"),
-			`// messageStorage: ["sqlite"],\nmodule.exports = ${JSON.stringify({
-				messageStorage: ["sqlite", "text"],
-				mariadb: dbConfig,
-			})};`
+			'// messageStorage: ["sqlite"],\nmodule.exports = {\n' +
+				'\tmessageStorage: ["sqlite", "text"], // kept\n' +
+				`\tmariadb: ${JSON.stringify(dbConfig)},\n};\n`
 		);
 		// Start from no tables at all, the way a new install does.
 		await conn.query("DROP TABLE IF EXISTS messages, reactions, options");
@@ -968,6 +1076,16 @@ describe.skipIf(!enabled)("migrate-sqlite-to-mariadb", function () {
 		expect(res.out).to.include("--force");
 	});
 
+	it("names the real reason it cannot connect, without the password", async function () {
+		const placeholder = path.join(logs, "nobody.sqlite3");
+		fs.writeFileSync(placeholder, "");
+		const res = await run(["-c", "mariadb.password=not-the-password-42"]);
+		fs.rmSync(placeholder);
+		expect(res.code, res.out).to.equal(1);
+		expect(res.out).to.include("Access denied");
+		expect(res.out).to.not.include("not-the-password-42");
+	});
+
 	it("copies a stock sqlite store one to one, and a re-run adds nothing", async function () {
 		await writeStore(stock, 3000);
 		downgrade(stock, STOCK_VERSION);
@@ -977,20 +1095,32 @@ describe.skipIf(!enabled)("migrate-sqlite-to-mariadb", function () {
 		const first = await run(["--sqlite", stock, "--user", "mig_full", "--batch", "500"]);
 		expect(first.code, first.out).to.equal(0);
 		expect(first.out).to.include("verified, all");
+		expect(first.out).to.include("no such user any more, copying anyway");
 		expect(await destRows("mig_full")).to.deep.equal(expected);
 
 		// One user copied says nothing about the others.
 		const oneUser = await run(["--sqlite", stock, "--user", "mig_full", "--update-config"]);
 		expect(oneUser.code, oneUser.out).to.equal(1);
 		expect(fs.readFileSync(path.join(home, "config.js"), "utf8")).to.include(
-			'"messageStorage":["sqlite","text"]'
+			'\tmessageStorage: ["sqlite", "text"], // kept'
 		);
 
 		const everyone = await run(["--update-config"]);
 		expect(everyone.code, everyone.out).to.equal(0);
+		expect(everyone.out).to.include("Done. config.js now says");
 		const config = fs.readFileSync(path.join(home, "config.js"), "utf8");
-		expect(config).to.include('"messageStorage":["mariadb", "text"]');
+		expect(config).to.include('\tmessageStorage: ["mariadb", "text"], // kept');
 		expect(config).to.include('// messageStorage: ["sqlite"],');
+
+		fs.writeFileSync(
+			path.join(home, "config.js"),
+			`module.exports = {\n\tmariadb: ${JSON.stringify(dbConfig)},\n};\n`
+		);
+		const noKey = await run(["--update-config"]);
+		expect(noKey.code, noKey.out).to.equal(0);
+		expect(noKey.out).to.include("Add this line");
+		expect(noKey.out).to.not.include("re-run");
+		fs.writeFileSync(path.join(home, "config.js"), config);
 
 		const again = await run(["--sqlite", stock, "--user", "mig_full"]);
 		expect(again.code, again.out).to.equal(0);

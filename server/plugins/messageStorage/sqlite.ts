@@ -66,6 +66,9 @@ const ftsTable = `CREATE VIRTUAL TABLE messages_fts USING fts5(
 // and have to be backfilled by a migration (see 1785369600000).
 const searchableTypes = "'message', 'action', 'notice'";
 
+// Merged into the stored blob of a redacted message.
+const REDACTED_PATCH = JSON.stringify({text: "", previews: [], redacted: true});
+
 const ftsTriggers = [
 	`CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
 		WHEN new.type IN (${searchableTypes}) AND json_extract(new.msg, '$.text') IS NOT NULL
@@ -584,6 +587,7 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 			return; // nothing to do
 		}
 
+		const started = Date.now();
 		this.database.exec("BEGIN EXCLUSIVE TRANSACTION");
 
 		try {
@@ -601,6 +605,13 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 
 		this.database.exec("COMMIT");
 		this.database.exec("VACUUM");
+
+		if (version !== 0) {
+			log.info(
+				`sqlite messages schema for ${this.userName} is up to date, migrations finished in ` +
+					`${((Date.now() - started) / 1000).toFixed(1)}s`
+			);
+		}
 	}
 
 	// helper method that vacuums the db, meant to be used by migration related cli commands
@@ -1069,6 +1080,78 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 			`DELETE FROM reactions
 			WHERE network = ? AND channel = ? AND target = ? AND nick = ? AND reaction = ?`
 		).run(network.uuid, channel.name.toLowerCase(), target, nick, reaction);
+	}
+
+	// eslint-disable-next-line @typescript-eslint/require-await
+	async redactMessage(network: Network, channel: Channel, msgid: string) {
+		if (!this.isEnabled) {
+			return;
+		}
+
+		const where = "network = ? AND channel = ? AND msgid = ?";
+		const params = [network.uuid, channel.name.toLowerCase(), msgid];
+
+		this.transaction(() => {
+			this.stmt(
+				`DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE ${where})`
+			).run(...params);
+			this.stmt(`UPDATE messages SET msg = json_patch(msg, ?) WHERE ${where}`).run(
+				REDACTED_PATCH,
+				...params
+			);
+		});
+	}
+
+	// eslint-disable-next-line @typescript-eslint/require-await
+	async renameChannel(network: Network, channel: Channel, oldName: string) {
+		if (!this.isEnabled) {
+			return;
+		}
+
+		const from = oldName.toLowerCase();
+		const to = channel.name.toLowerCase();
+
+		if (from === to) {
+			return;
+		}
+
+		const moved = "SELECT id FROM messages WHERE network = ? AND channel = ?";
+
+		// The index token carries the channel, so moved rows are indexed again.
+		this.transaction(() => {
+			this.stmt(`DELETE FROM messages_fts WHERE rowid IN (${moved})`).run(network.uuid, from);
+			this.stmt(
+				`INSERT INTO messages_fts(rowid, text, loc)
+				SELECT id, json_extract(msg, '$.text'), 'l' || replace(network, '-', '') || 'c' || hex(?)
+				FROM messages WHERE network = ? AND channel = ? AND type IN (${searchableTypes})
+					AND json_extract(msg, '$.text') IS NOT NULL`
+			).run(to, network.uuid, from);
+			this.stmt("UPDATE messages SET channel = ? WHERE network = ? AND channel = ?").run(
+				to,
+				network.uuid,
+				from
+			);
+			this.stmt(
+				"UPDATE OR IGNORE reactions SET channel = ? WHERE network = ? AND channel = ?"
+			).run(to, network.uuid, from);
+			this.stmt("DELETE FROM reactions WHERE network = ? AND channel = ?").run(
+				network.uuid,
+				from
+			);
+		});
+	}
+
+	private transaction(run: () => void) {
+		this.database.exec("BEGIN");
+
+		try {
+			run();
+		} catch (e) {
+			this.database.exec("ROLLBACK");
+			throw e;
+		}
+
+		this.database.exec("COMMIT");
 	}
 
 	// eslint-disable-next-line @typescript-eslint/require-await
