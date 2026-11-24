@@ -14,7 +14,9 @@ export function applyRedaction(client: Client, network: Network, chan: Chan, msg
 	const msg = chan.messages.find((m) => m.msgid === msgid);
 
 	if (msg) {
-		Object.assign(msg, {text: "", previews: [], redacted: true});
+		msg.text = "";
+		msg.previews = [];
+		msg.redacted = true;
 	}
 
 	client.emit("msg:redacted", {chan: chan.id, msgid});

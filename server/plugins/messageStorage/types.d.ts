@@ -35,6 +35,14 @@ interface MessageStorage {
 	getMessages(network: Network, channel: Channel, nextID: () => number): Promise<Message[]>;
 
 	canProvideMessages(): boolean;
+
+	// Clears the text of every stored message with this msgid in the channel
+	// and marks it redacted. Optional: text logs cannot be rewritten.
+	redactMessage?(network: Network, channel: Channel, msgid: string): Promise<void>;
+
+	// Moves the channel's history from oldName to channel.name, merging into
+	// anything already stored under the new name.
+	renameChannel?(network: Network, channel: Channel, oldName: string): Promise<void>;
 }
 
 type SearchFunction = (query: SearchQuery) => Promise<SearchResponse>;

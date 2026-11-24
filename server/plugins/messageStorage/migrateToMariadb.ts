@@ -11,6 +11,7 @@ import {migrations} from "./sqlite";
 import {
 	ADD_FULLTEXT,
 	channelKey,
+	checkConnection,
 	ensureSchema,
 	fitsChars,
 	hasFullText,
@@ -375,10 +376,9 @@ async function migrateUser(
 		}
 
 		say(
-			`${job.user}: copied ${human(copied)} messages in ${(
-				(Date.now() - started) /
-				1000
-			).toFixed(0)}s`
+			`${job.user}: ${stopped ? "INTERRUPTED after copying" : "copied"} ${human(
+				copied
+			)} messages in ${((Date.now() - started) / 1000).toFixed(0)}s`
 		);
 
 		if (droppedMsgids > 0) {
@@ -577,6 +577,8 @@ export async function migrateSqliteToMariaDb(
 	jobs: MigrationJob[],
 	opts: MigrationOptions
 ): Promise<"done" | "skipped" | "stopped"> {
+	await checkConnection(opts.connection);
+
 	const pool = mariadb.createPool({
 		...opts.connection,
 		connectionLimit: 2,

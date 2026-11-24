@@ -13,7 +13,11 @@ import {
 	MigrationJob,
 	MigrationRefused,
 } from "../plugins/messageStorage/migrateToMariadb";
-import {currentSchemaVersion, ensureSchema} from "../plugins/messageStorage/mariadbSchema";
+import {
+	checkConnection,
+	currentSchemaVersion,
+	ensureSchema,
+} from "../plugins/messageStorage/mariadbSchema";
 
 const program = new Command("storage").description(
 	"various utilities related to the message storage"
@@ -187,14 +191,16 @@ async function cleanUser(manager: ClientManager, user: string) {
 
 async function runSchemaUpgrade() {
 	const cfg = Config.values.mariadb;
-	const conn = await mariadb.createConnection({
+	const connection = {
 		host: cfg.host,
 		port: cfg.port,
 		user: cfg.user,
 		password: cfg.password,
 		database: cfg.database,
 		ssl: cfg.ssl,
-	});
+	};
+	await checkConnection(connection);
+	const conn = await mariadb.createConnection(connection);
 	const started = Date.now();
 
 	try {
@@ -243,6 +249,12 @@ async function runMariaDbMigration(user: string | undefined, options: Record<str
 		);
 	}
 
+	const users = new ClientManager().getUsers();
+
+	for (const job of jobs.filter((j) => !users.includes(j.user))) {
+		log.warn(`${job.sqlite}: no such user any more, copying anyway`);
+	}
+
 	log.info(
 		"This only reads the sqlite files, so The Lounge may keep running on sqlite meanwhile. " +
 			"Anything it logs after a user is copied is not included: for a complete move, stop " +
@@ -283,7 +295,14 @@ async function runMariaDbMigration(user: string | undefined, options: Record<str
 	process.off("SIGTERM", onSignal);
 
 	if (result === "stopped") {
-		log.warn("Interrupted. Run the same command again to continue where it stopped.");
+		// stdout as well as stderr, so it is not lost among the progress lines.
+		const resume = `thelounge storage migrate-mariadb${user ? ` ${user}` : ""}${
+			options.force ? " --force" : ""
+		}`;
+		log.info(
+			`INTERRUPTED: the copy is NOT complete. To continue where it stopped, run: ${resume}`
+		);
+		log.warn("Interrupted before the copy was complete.");
 		return 130;
 	}
 
@@ -314,30 +333,53 @@ function switchConfig(update: boolean) {
 	const list = JSON.stringify(wanted).replace(/,/g, ", ");
 	const line = `messageStorage: ${list},`;
 	const file = Config.getConfigPath();
-	// The key may be bare or quoted, but not inside a // comment; only the array
-	// after it is replaced.
-	const pattern = /(?<!\/\/[^\n]*)((["']?)messageStorage\2\s*:\s*)\[[^\]]*\]/;
+	// Only a key that starts its line, bare or quoted, so a commented-out line
+	// never matches; only the array after it is replaced.
+	const pattern = /^(\s*(["']?)messageStorage\2\s*:\s*)\[[^\]]*\]/m;
 
-	if (update && fs.existsSync(file)) {
-		const text = fs.readFileSync(file, "utf8");
-
-		if (pattern.test(text)) {
-			// A crash mid-write must not leave a truncated config.js behind.
-			const temp = `${file}.${process.pid}.tmp`;
-			fs.writeFileSync(temp, text.replace(pattern, `$1${list}`));
-			fs.chmodSync(temp, fs.statSync(file).mode & 0o7777);
-			fs.renameSync(temp, file);
-			log.info(`Done. config.js now says: ${line} Restart The Lounge to use MariaDB.`);
-			return;
-		}
-
-		log.warn(`Could not find messageStorage in ${file} to change it.`);
+	if (!update) {
+		log.info(
+			`Done. To use MariaDB, set this in ${file} (or re-run with --update-config) ` +
+				`and restart The Lounge:\n    ${line}`
+		);
+		return;
 	}
 
-	log.info(
-		`Done. To use MariaDB, set this in ${file} (or re-run with --update-config) ` +
-			`and restart The Lounge:\n    ${line}`
-	);
+	const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+
+	if (!pattern.test(text)) {
+		log.warn(
+			`Done copying, but ${file} has no messageStorage line to change. Add this line ` +
+				`inside module.exports and restart The Lounge:\n    ${line}`
+		);
+		return;
+	}
+
+	// A crash mid-write must not leave a truncated config.js behind.
+	const temp = `${file}.${process.pid}.tmp`;
+	fs.writeFileSync(temp, text.replace(pattern, `$1${list}`));
+	fs.chmodSync(temp, fs.statSync(file).mode & 0o7777);
+	fs.renameSync(temp, file);
+
+	if (!effectiveMessageStorage(file).includes("mariadb")) {
+		log.warn(
+			`Done copying, but ${file} still does not select mariadb after the edit. Set this ` +
+				`line yourself and restart The Lounge:\n    ${line}`
+		);
+		return;
+	}
+
+	log.info(`Done. config.js now says: ${line} Restart The Lounge to use MariaDB.`);
+}
+
+function effectiveMessageStorage(file: string): string[] {
+	try {
+		delete require.cache[require.resolve(file)];
+		// eslint-disable-next-line @typescript-eslint/no-var-requires
+		return ((require(file) as {messageStorage?: string[]}).messageStorage ?? []).map(String);
+	} catch {
+		return [];
+	}
 }
 
 export default program;

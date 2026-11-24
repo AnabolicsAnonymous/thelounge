@@ -16,6 +16,7 @@ import {acquirePools, releasePools, setupOnce, Pools} from "./mariadbPool";
 import {
 	AUTO_UPGRADE_MAX_ROWS,
 	channelKey,
+	checkConnection,
 	ensureSchema,
 	fitsChars,
 	hasFullText,
@@ -55,6 +56,9 @@ const CONTEXT_TIMEOUT_PREFIX = statementTimeout(CONTEXT_TIMEOUT_SECONDS);
 
 const ER_STATEMENT_TIMEOUT = 1969;
 const ER_DATA_TOO_LONG = 1406;
+
+// Merged into the stored blob of a redacted message.
+const REDACTED_PATCH = JSON.stringify({text: "", previews: [], redacted: true});
 
 // InnoDB cannot evaluate MATCH without a FULLTEXT index; it errors instead.
 const ER_FT_MATCHING_KEY_NOT_FOUND = 1191;
@@ -103,6 +107,7 @@ type SearchResultRow = StoredMessageRow & {
 
 class MariaDbMessageStorage implements SearchableMessageStorage {
 	static autoUpgradeMaxRows = AUTO_UPGRADE_MAX_ROWS;
+	static retryDelayMs = 10 * 1000;
 
 	isEnabled: boolean;
 	userName: string;
@@ -112,6 +117,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	// pools still hold sockets to release.
 	private closed: boolean;
 	private pendingWrites = new Set<Promise<void>>();
+	private retryTimer?: NodeJS.Timeout;
 
 	constructor(userName: string) {
 		this.userName = userName;
@@ -124,19 +130,49 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	// `ready` before touching a pool.
 	enable() {
 		this.pools = acquirePools();
-
-		this.ready = setupOnce(() => this.setup()).catch((e) => {
-			this.isEnabled = false;
-			log.error(
-				`mariadb: failed to initialise message storage for ${this.userName}: ${String(e)}`
-			);
-			// A database that is down must not take the whole server with it.
-		});
-
 		this.isEnabled = true;
+		this.ready = this.start(MariaDbMessageStorage.retryDelayMs);
+	}
+
+	// A database that is down must not take the whole server with it: storage
+	// stays off and the connection is retried, backing off up to five minutes.
+	private start(delay: number): Promise<void> {
+		return setupOnce(() => this.setup()).then(
+			() => {
+				this.isEnabled = !this.closed;
+			},
+			() => {
+				this.isEnabled = false;
+
+				if (!this.closed) {
+					this.retryTimer = setTimeout(() => {
+						this.ready = this.start(Math.min(delay * 2, 5 * 60 * 1000));
+					}, delay).unref();
+				}
+			}
+		);
 	}
 
 	private async setup() {
+		const cfg = Config.values.mariadb;
+
+		try {
+			await checkConnection({
+				host: cfg.host,
+				port: cfg.port,
+				user: cfg.user,
+				password: cfg.password,
+				database: cfg.database,
+				ssl: cfg.ssl,
+			});
+		} catch (e: any) {
+			log.error(
+				`mariadb: ${e.message}. MariaDB message storage is OFF: messages are not being ` +
+					"stored there. Retrying in the background."
+			);
+			throw e;
+		}
+
 		const conn = await this.pools!.write.getConnection();
 
 		try {
@@ -177,6 +213,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		}
 
 		this.closed = true;
+		clearTimeout(this.retryTimer);
 
 		await this.ready.catch(() => undefined);
 
@@ -671,6 +708,75 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 				"AND target = ? AND LOWER(nick) = LOWER(?) AND reaction = ?",
 			[this.userName, network.uuid, channelKey(channel.name), target, nick, reaction]
 		);
+	}
+
+	redactMessage(network: Network, channel: Channel, msgid: string) {
+		return this.track(
+			(async () => {
+				const pools = await this.live();
+
+				if (!pools) {
+					return;
+				}
+
+				await pools.write.query(
+					"UPDATE messages SET text = '', msg = JSON_MERGE_PATCH(msg, ?) " +
+						"WHERE user = ? AND network = ? AND channel = ? AND msgid = ?",
+					[REDACTED_PATCH, this.userName, network.uuid, channelKey(channel.name), msgid]
+				);
+			})()
+		);
+	}
+
+	renameChannel(network: Network, channel: Channel, oldName: string) {
+		return this.track(this.moveChannel(network, channel, oldName));
+	}
+
+	private async moveChannel(network: Network, channel: Channel, oldName: string) {
+		const pools = await this.live();
+		const from = channelKey(oldName);
+		const to = channelKey(channel.name);
+
+		if (!pools || from === to) {
+			return;
+		}
+
+		const conn = await pools.write.getConnection();
+		const where = "WHERE user = ? AND network = ? AND channel = ?";
+		const old = [this.userName, network.uuid, from];
+
+		try {
+			await conn.beginTransaction();
+			await conn.query(`UPDATE messages SET channel = ? ${where}`, [to, ...old]);
+
+			try {
+				await conn.query(
+					"INSERT INTO reactions (user, network, channel, target, nick, reaction, time) " +
+						"SELECT r.user, r.network, ?, r.target, r.nick, r.reaction, r.time " +
+						"FROM reactions r WHERE r.user = ? AND r.network = ? AND r.channel = ? " +
+						"ON DUPLICATE KEY UPDATE time = reactions.time",
+					[to, ...old]
+				);
+				await conn.query(`DELETE FROM reactions ${where}`, old);
+			} catch (e) {
+				// Version 1 has a narrower reactions channel column.
+				if (!isSqlErrno(e, ER_DATA_TOO_LONG)) {
+					throw e;
+				}
+
+				log.error(
+					`mariadb: reactions in ${oldName} stay behind: ${channel.name} is too long for ` +
+						"the old table layout; run `thelounge storage upgrade`"
+				);
+			}
+
+			await conn.commit();
+		} catch (e) {
+			await conn.rollback();
+			throw e;
+		} finally {
+			await conn.release();
+		}
 	}
 
 	async getReactions(network: Network, channel: Channel, msgids: string[]) {

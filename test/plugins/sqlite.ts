@@ -612,6 +612,70 @@ describe("SQLite reactions", function () {
 	});
 });
 
+describe("SQLite redaction and rename", function () {
+	let store: MessageStorage;
+	const net = {uuid: "edit-net"} as any;
+	let id = 0;
+	const nextID = () => id++;
+
+	const message = (text: string, time: number, msgid?: string) =>
+		new Msg({type: MessageType.MESSAGE, text, time: new Date(time), msgid} as any);
+
+	const search = async (searchTerm: string, channelName = "") =>
+		(await store.search({searchTerm, networkUuid: net.uuid, channelName, offset: 0})).results;
+
+	beforeEach(function () {
+		store = new MessageStorage("testUser");
+		store._enable(":memory:");
+	});
+
+	afterEach(async function () {
+		await store.close();
+	});
+
+	it("clears a redacted message everywhere it is read", async function () {
+		const chan = {name: "#Redact"} as any;
+		await store.index(net, chan, message("keep this", 1, "a"));
+		await store.index(net, chan, message("secret words", 2, "b"));
+		await store.index(net, {name: "#other"} as any, message("secret elsewhere", 3, "b"));
+
+		await store.redactMessage(net, chan, "b");
+
+		const rows = await store.getMessages(net, chan, nextID);
+		expect(rows.map((m) => [m.text, m.redacted])).to.deep.equal([
+			["keep this", undefined],
+			["", true],
+		]);
+		expect((await search("secret")).map((m) => m.text)).to.deep.equal(["secret elsewhere"]);
+		const around = await store.getMessagesAround(net, chan, {msgid: "b"}, 1, 1, nextID);
+		expect(around.map((m) => m.redacted)).to.deep.equal([undefined, true]);
+	});
+
+	it("moves history and reactions to the new name, merging", async function () {
+		const oldChan = {name: "#Old"} as any;
+		const newChan = {name: "#New"} as any;
+		await store.index(net, oldChan, message("before rename", 1, "a"));
+		await store.index(net, newChan, message("already there", 2, "b"));
+		await store.addReaction(net, oldChan, {target: "a", reaction: "+", nick: "x", time: 1});
+		await store.addReaction(net, newChan, {target: "a", reaction: "+", nick: "x", time: 2});
+		await store.addReaction(net, oldChan, {target: "a", reaction: "-", nick: "x", time: 3});
+
+		await store.renameChannel(net, newChan, "#Old");
+
+		expect((await store.getMessages(net, newChan, nextID)).map((m) => m.text)).to.deep.equal([
+			"before rename",
+			"already there",
+		]);
+		expect(await store.getMessages(net, oldChan, nextID)).to.be.empty;
+		expect((await store.getReactions(net, newChan, ["a"])).get("a")).to.have.lengthOf(2);
+		expect((await store.getReactions(net, oldChan, ["a"])).size).to.equal(0);
+		expect((await search("rename", "#new")).map((m) => m.text)).to.deep.equal([
+			"before rename",
+		]);
+		expect(await search("rename", "#old")).to.be.empty;
+	});
+});
+
 function dateAddDays(date: Date, days: number) {
 	const ret = new Date(date.valueOf());
 	ret.setDate(date.getDate() + days);

@@ -74,7 +74,14 @@ export async function releasePools(): Promise<void> {
 // The schema is global, so it is set up once per process, not once per user.
 export function setupOnce(run: () => Promise<void>): Promise<void> {
 	if (!setupPromise) {
-		setupPromise = run();
+		const attempt = run();
+		setupPromise = attempt;
+		// A failed attempt is not cached, so a later retry runs it again.
+		attempt.catch(() => {
+			if (setupPromise === attempt) {
+				setupPromise = undefined;
+			}
+		});
 	}
 
 	return setupPromise;
