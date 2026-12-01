@@ -2,11 +2,13 @@
 	<span
 		:class="['user', {[nickColor]: store.state.settings.coloredNicks}, {active: active}]"
 		:data-name="user.nick"
+		:title="accountTitle"
 		role="button"
 		v-on="onHover ? {mouseenter: hover} : {}"
 		@click.prevent="openContextMenu"
 		@contextmenu.prevent="openContextMenu"
-		><template v-if="html"><span class="nick" v-html="html"></span></template
+		><img v-if="avatar" :src="avatar" class="user-avatar" alt="" /><template v-if="html"
+			><span class="nick" v-html="html"></span></template
 		><template v-else>{{ mode }}{{ user.nick }}</template
 		><span v-if="user.isBot" class="user-bot-indicator" title="Bot"> [bot]</span
 		><StatusIcon v-if="includeStatusIcon" :away="!!user.away" tooltip-dir="w" :online="true"
@@ -61,6 +63,26 @@ export default defineComponent({
 		// TODO: Nick must be ! because our user prop union includes UserInMessage
 		const nickColor = computed(() => colorClass(props.user.nick!));
 
+		const accountTitle = computed(() => {
+			const account = props.user.account;
+			const metadata = props.user.metadata || {};
+			const lines = [
+				metadata["display-name"],
+				metadata.status && `Status: ${metadata.status}`,
+				metadata.homepage && `Homepage: ${metadata.homepage}`,
+				account &&
+					account.toLowerCase() !== props.user.nick?.toLowerCase() &&
+					`Logged in as ${account}`,
+			].filter(Boolean);
+			return lines.length ? lines.join("\n") : undefined;
+		});
+
+		// The server only hands out copies from its own storage
+		const avatar = computed(() => {
+			const url = props.user.metadata?.avatar;
+			return url?.startsWith("storage/") ? url : undefined;
+		});
+
 		const hover = () => {
 			if (props.onHover) {
 				return props.onHover(props.user as UserInMessage);
@@ -83,6 +105,8 @@ export default defineComponent({
 		return {
 			mode,
 			nickColor,
+			accountTitle,
+			avatar,
 			hover,
 			openContextMenu,
 			store,

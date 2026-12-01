@@ -12,6 +12,7 @@
 		</button>
 		<span v-else class="collapse-network" />
 		<div class="lobby-wrap">
+			<img v-if="icon" :src="icon" class="network-icon" alt="" />
 			<span :title="channel.name" class="name">{{ channel.name }}</span>
 			<span
 				v-if="network.status.connected && !network.status.secure"
@@ -81,6 +82,12 @@ export default defineComponent({
 			return roundBadgeNumber(channel.value.unread);
 		});
 
+		// The server only hands out copies from its own storage
+		const icon = computed(() => {
+			const url = props.network.serverOptions?.icon;
+			return url?.startsWith("storage/") ? url : undefined;
+		});
+
 		const onCollapseClick = () => {
 			collapseNetwork(props.network, !props.network.isCollapsed);
 		};
@@ -93,6 +100,7 @@ export default defineComponent({
 			channel,
 			joinChannelLabel,
 			unreadCount,
+			icon,
 			onCollapseClick,
 			getExpandLabel,
 		};
