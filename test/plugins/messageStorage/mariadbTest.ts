@@ -347,6 +347,8 @@ describe.skipIf(!enabled)("MariaDB schema upgrade", function () {
 		const errorStub = sinon.stub(log, "error");
 		const original = MariaDbMessageStorage.retryDelayMs;
 		MariaDbMessageStorage.retryDelayMs = 100;
+		const grace = MariaDbMessageStorage.startupGraceMs;
+		MariaDbMessageStorage.startupGraceMs = 0;
 		Config.values.mariadb = testConfig;
 		const s = new MariaDbMessageStorage("upgrader");
 		const n = {uuid: net} as Network;
@@ -377,6 +379,43 @@ describe.skipIf(!enabled)("MariaDB schema upgrade", function () {
 		} finally {
 			await s.close();
 			MariaDbMessageStorage.retryDelayMs = original;
+			MariaDbMessageStorage.startupGraceMs = grace;
+			connectStub.restore();
+			errorStub.restore();
+		}
+	});
+
+	it("waits for a database that comes up just after the server", async function () {
+		const refused = Object.assign(new Error("connect ECONNREFUSED"), {code: "ECONNREFUSED"});
+		const connectStub = sinon.stub(mariadb, "createConnection");
+		connectStub.onFirstCall().rejects(refused);
+		connectStub.callThrough();
+		const errorStub = sinon.stub(log, "error");
+		const retry = MariaDbMessageStorage.startupRetryMs;
+		MariaDbMessageStorage.startupRetryMs = 50;
+		Config.values.mariadb = testConfig;
+		const s = new MariaDbMessageStorage("upgrader");
+		const n = {uuid: net} as Network;
+		const chan = {name: "#early"} as Chan;
+
+		try {
+			s.enable();
+			await s.index(
+				n,
+				chan,
+				new Msg({type: MessageType.MESSAGE, text: "early", time: new Date(1)} as any)
+			);
+			let id = 0;
+			expect((await s.getMessages(n, chan, () => id++)).map((m) => m.text)).to.deep.equal([
+				"early",
+			]);
+			const logged = errorStub.args.map((a) => String(a[0])).join("\n");
+			expect(logged).to.include("Waiting for the database");
+			expect(logged).to.not.include("storage is OFF");
+			await s.deleteChannel(n, chan);
+		} finally {
+			await s.close();
+			MariaDbMessageStorage.startupRetryMs = retry;
 			connectStub.restore();
 			errorStub.restore();
 		}
