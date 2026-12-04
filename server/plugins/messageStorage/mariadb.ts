@@ -108,6 +108,8 @@ type SearchResultRow = StoredMessageRow & {
 class MariaDbMessageStorage implements SearchableMessageStorage {
 	static autoUpgradeMaxRows = AUTO_UPGRADE_MAX_ROWS;
 	static retryDelayMs = 10 * 1000;
+	static startupGraceMs = 60 * 1000;
+	static startupRetryMs = 5 * 1000;
 
 	isEnabled: boolean;
 	userName: string;
@@ -118,6 +120,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	private closed: boolean;
 	private pendingWrites = new Set<Promise<void>>();
 	private retryTimer?: NodeJS.Timeout;
+	private graceEnds = 0;
 
 	constructor(userName: string) {
 		this.userName = userName;
@@ -131,6 +134,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	enable() {
 		this.pools = acquirePools();
 		this.isEnabled = true;
+		this.graceEnds = Date.now() + MariaDbMessageStorage.startupGraceMs;
 		this.ready = this.start(MariaDbMessageStorage.retryDelayMs);
 	}
 
@@ -142,6 +146,14 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 				this.isEnabled = !this.closed;
 			},
 			() => {
+				// A database that boots alongside the server is waited for: history
+				// is loaded once at start, and nothing received meanwhile is dropped.
+				if (!this.closed && Date.now() < this.graceEnds) {
+					return new Promise<void>((resolve) => {
+						setTimeout(resolve, MariaDbMessageStorage.startupRetryMs);
+					}).then(() => this.start(delay));
+				}
+
 				this.isEnabled = false;
 
 				if (!this.closed) {
@@ -167,8 +179,11 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			});
 		} catch (e: any) {
 			log.error(
-				`mariadb: ${e.message}. MariaDB message storage is OFF: messages are not being ` +
-					"stored there. Retrying in the background."
+				`mariadb: ${e.message}. ` +
+					(Date.now() < this.graceEnds
+						? "Waiting for the database to come up."
+						: "MariaDB message storage is OFF: messages are not being " +
+						  "stored there. Retrying in the background.")
 			);
 			throw e;
 		}

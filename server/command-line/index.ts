@@ -32,7 +32,37 @@ try {
 }
 
 // Create packages/package.json
-createPackagesFolder();
+try {
+	createPackagesFolder();
+} catch (e: any) {
+	if (e.code !== "EACCES" && e.code !== "EPERM") {
+		throw e;
+	}
+
+	log.error(
+		`Cannot write to ${Config.getHomePath()}. It must be the folder of The Lounge ` +
+			`(with config.js and users in it) and belong to the user The Lounge runs as` +
+			(process.getuid ? ` (uid ${process.getuid()}).` : ".")
+	);
+	process.exit(1);
+}
+
+// Database settings from the environment keep the password out of config.js and the process list
+for (const key of ["host", "user", "password", "database"] as const) {
+	const value = process.env[`THELOUNGE_MARIADB_${key.toUpperCase()}`];
+
+	if (value) {
+		Config.values.mariadb[key] = value;
+	}
+}
+
+// Naming a database host in the environment also selects MariaDB as the message storage
+if (process.env.THELOUNGE_MARIADB_HOST && !Config.values.messageStorage.includes("mariadb")) {
+	Config.values.messageStorage = [
+		"mariadb",
+		...Config.values.messageStorage.filter((s) => s !== "sqlite"),
+	];
+}
 
 // Merge config key-values passed as CLI options into the main config
 Config.merge(program.opts().config);

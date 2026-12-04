@@ -141,8 +141,8 @@ class ClientManager {
 
 				if (client) {
 					client.quit(true).catch((e: unknown) => {
-							log.error(`Failed to shut ${name} down cleanly: ${String(e)}`);
-						});
+						log.error(`Failed to shut ${name} down cleanly: ${String(e)}`);
+					});
 					this.clients = _.without(this.clients, client);
 					log.info(`User ${colors.bold(name)} disconnected and removed.`);
 				}
