@@ -3,8 +3,22 @@ import {IrcEventHandler} from "../../client";
 import Msg from "../../models/msg";
 import {MessageType} from "../../../shared/types/msg";
 
-// Handled by their own plugins
-const HANDLED = new Set(["MARKREAD", "REDACT", "RENAME", "REGISTER", "VERIFY"]);
+// Handled by their own plugins. The numerics are draft/metadata-2 replies.
+const HANDLED = new Set([
+	"MARKREAD",
+	"REDACT",
+	"RENAME",
+	"REGISTER",
+	"VERIFY",
+	"CHATHISTORY",
+	"METADATA",
+	"761",
+	"766",
+	"770",
+	"771",
+	"772",
+	"774",
+]);
 
 export default <IrcEventHandler>function (irc, network) {
 	const client = this;

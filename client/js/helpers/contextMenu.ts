@@ -289,8 +289,13 @@ export function generateUserContextMenu(
 	store: TypedStore,
 	channel: ClientChan,
 	network: ClientNetwork,
-	user: Pick<ClientUser, "nick" | "modes">
+	user: Pick<ClientUser, "nick" | "modes"> & {account?: string}
 ): ContextMenuItem[] {
+	const account =
+		user.account && user.account.toLowerCase() !== user.nick.toLowerCase()
+			? ` (${user.account})`
+			: "";
+
 	const currentChannelUser: ClientUser | Record<string, never> = channel
 		? channel.users.find((u) => u.nick === network.nick) || {}
 		: {};
@@ -310,7 +315,7 @@ export function generateUserContextMenu(
 
 	const items: ContextMenuItem[] = [
 		{
-			label: user.nick,
+			label: user.nick + account,
 			type: "item",
 			class: "user",
 			action: whois,

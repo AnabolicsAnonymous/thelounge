@@ -9,6 +9,10 @@ class User {
 	nick!: string;
 	lastMessage!: number;
 	isBot!: boolean;
+	// Services account, "" when not logged in or not known
+	account!: string;
+	// draft/metadata-2 values for the keys the interface shows
+	metadata?: Record<string, string>;
 
 	constructor(attr: Partial<User>, prefix?: Prefix) {
 		_.defaults(this, attr, {
@@ -17,6 +21,7 @@ class User {
 			nick: "",
 			lastMessage: 0,
 			isBot: false,
+			account: "",
 		});
 
 		Object.defineProperty(this, "mode", {
@@ -41,6 +46,8 @@ class User {
 			away: this.away,
 			lastMessage: this.lastMessage,
 			isBot: this.isBot,
+			account: this.account,
+			metadata: this.metadata,
 		};
 	}
 }

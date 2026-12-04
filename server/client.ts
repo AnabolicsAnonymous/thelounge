@@ -70,6 +70,7 @@ const events = [
 	"readmarker",
 	"redact",
 	"rename",
+	"metadata",
 ];
 
 type MoreResponse = {

@@ -29,6 +29,8 @@ export type SharedServerOptions = {
 	chathistory: boolean;
 	// Messages can be deleted (draft/message-redaction)
 	redaction: boolean;
+	// Network icon from the server's preview storage, "" when none
+	icon?: string;
 };
 
 export type SharedNetworkStatus = {

@@ -5,8 +5,32 @@ import {MessageType} from "../../../shared/types/msg";
 
 export default <IrcEventHandler>function (irc, network) {
 	const client = this;
+	let loggedIn = false;
+
+	// Services that come back advertise sasl again: log in while connected
+	// https://ircv3.net/specs/extensions/sasl-3.2#usage-of-sasl-with-cap-notify
+	irc.on("cap ack", (data) => {
+		const mechanism = String(irc.options.sasl_mechanism || "PLAIN").toUpperCase();
+		const offered = irc.network.cap.available.get("sasl");
+
+		if (
+			!network.sasl ||
+			loggedIn ||
+			!irc.connection?.registered ||
+			!data?.capabilities ||
+			!("sasl" in data.capabilities) ||
+			(offered && !String(offered).toUpperCase().split(",").includes(mechanism))
+		) {
+			return;
+		}
+
+		irc.raw("AUTHENTICATE", mechanism);
+	});
+
+	irc.on("socket close", () => (loggedIn = false));
 
 	irc.on("loggedin", (data) => {
+		loggedIn = true;
 		const lobby = network.getLobby();
 
 		const msg = new Msg({
@@ -68,6 +92,7 @@ export default <IrcEventHandler>function (irc, network) {
 	});
 
 	irc.on("loggedout", () => {
+		loggedIn = false;
 		const lobby = network.getLobby();
 
 		const msg = new Msg({

@@ -70,6 +70,7 @@ const builtInInputs = [
 	"kick",
 	"kill",
 	"list",
+	"metadata",
 	"mode",
 	"msg",
 	"nick",

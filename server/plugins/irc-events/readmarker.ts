@@ -57,15 +57,39 @@ export default <IrcEventHandler>function (irc, network) {
 
 		markers.set(chan, Math.max(markers.get(chan) ?? 0, time));
 
-		const newest = chan.messages.findLast((m) => SERVER_TYPES.has(m.type));
-
-		// Read on another client up to (at least) what we have: clear the badge
-		if (newest && newest.time.getTime() <= time && (chan.unread > 0 || chan.highlight > 0)) {
-			chan.unread = 0;
-			chan.highlight = 0;
-			chan.firstUnread = chan.messages[chan.messages.length - 1].id;
-			client.emit("open", chan.id);
+		if (chan.unread === 0 && chan.highlight === 0) {
+			return;
 		}
+
+		// Read on another client up to this point: count only what came after it
+		const lastRead = chan.messages.findLastIndex((m) => m.time.getTime() <= time);
+
+		if (lastRead === -1) {
+			return;
+		}
+
+		let unread = 0;
+		let highlight = 0;
+
+		for (const msg of chan.messages.slice(lastRead + 1)) {
+			if (msg.self) {
+				unread = highlight = 0;
+			} else {
+				unread += SERVER_TYPES.has(msg.type) || msg.highlight ? 1 : 0;
+				highlight += msg.highlight ? 1 : 0;
+			}
+		}
+
+		// Never raise the count; this client may have read further already
+		chan.unread = Math.min(chan.unread, unread);
+		chan.highlight = Math.min(chan.highlight, highlight);
+		chan.firstUnread = Math.max(chan.firstUnread, chan.messages[lastRead].id);
+		client.emit("channel:read", {
+			chan: chan.id,
+			unread: chan.unread,
+			highlight: chan.highlight,
+			firstUnread: chan.firstUnread,
+		});
 	});
 
 	irc.on("socket close", function () {

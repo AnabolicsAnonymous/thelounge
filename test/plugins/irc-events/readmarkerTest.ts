@@ -53,14 +53,47 @@ describe("draft/read-marker", function () {
 		});
 		expect(chan.unread).to.equal(0);
 		expect(chan.firstUnread).to.equal(7);
-		expect(emitted).to.deep.equal([["open", chan.id]]);
+		expect(emitted).to.deep.equal([
+			["channel:read", {chan: chan.id, unread: 0, highlight: 0, firstUnread: 7}],
+		]);
 
 		// The server already knows; do not echo it back
 		markRead(network, chan);
 		expect(sent).to.be.empty;
 	});
 
-	it("keeps the badge when read only partway", function () {
+	it("recounts from the read position when read partway", function () {
+		const {irc, chan, emitted} = setup();
+		const at = (s: number) => new Date(`2026-01-01T00:00:0${s}.000Z`);
+		chan.messages.push(
+			new Msg({id: 8, type: MessageType.MESSAGE, time: at(2), highlight: true}),
+			new Msg({id: 9, type: MessageType.JOIN, time: at(3)}),
+			new Msg({id: 10, type: MessageType.MESSAGE, time: at(4)}),
+			new Msg({id: 11, type: MessageType.MESSAGE, time: at(5), highlight: true})
+		);
+		chan.unread = 4;
+		chan.highlight = 2;
+		irc.emit("unknown command", {
+			command: "MARKREAD",
+			params: ["#test-channel", "timestamp=2026-01-01T00:00:03.000Z"],
+		});
+		expect([chan.unread, chan.highlight, chan.firstUnread]).to.deep.equal([2, 1, 9]);
+		expect(emitted[0][1]).to.deep.equal({
+			chan: chan.id,
+			unread: 2,
+			highlight: 1,
+			firstUnread: 9,
+		});
+
+		// An older position never raises the count again
+		irc.emit("unknown command", {
+			command: "MARKREAD",
+			params: ["#test-channel", "timestamp=2026-01-01T00:00:01.000Z"],
+		});
+		expect([chan.unread, chan.highlight, chan.firstUnread]).to.deep.equal([2, 1, 9]);
+	});
+
+	it("keeps the badge when read before everything held", function () {
 		const {irc, chan} = setup();
 		chan.unread = 3;
 		irc.emit("unknown command", {

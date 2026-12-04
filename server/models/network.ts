@@ -9,6 +9,7 @@ import Config, {WebIRC} from "../config";
 import STSPolicies from "../plugins/sts";
 import ClientCertificate, {ClientCertificateType} from "../plugins/clientCertificate";
 import ScramSha256 from "../plugins/scram";
+import createNestedBatches, {Line} from "../plugins/nestedBatches";
 import Client from "../client";
 import log from "../log";
 import {MessageType} from "../../shared/types/msg";
@@ -157,6 +158,8 @@ class Network {
 		MONITOR: number | null;
 		chathistory: boolean;
 		redaction: boolean;
+		// Stored copy of the draft/ICON image, "" when none
+		icon: string;
 	};
 
 	monitorList!: string[];
@@ -201,6 +204,7 @@ class Network {
 				MONITOR: null,
 				chathistory: false,
 				redaction: false,
+				icon: "",
 			},
 
 			proxyHost: "",
@@ -361,6 +365,7 @@ class Network {
 		// handler, so a line irc-framework or an event handler cannot cope with
 		// would otherwise escape as an uncaught exception. Drop that line instead.
 		let scram: ScramSha256 | null = null;
+		let unnest = createNestedBatches();
 
 		this.irc.use((_irc: unknown, rawMiddleware: {use: (fn: RawMiddleware) => void}) => {
 			rawMiddleware.use((command, message, rawLine, _client, next) => {
@@ -378,6 +383,12 @@ class Network {
 
 				if (command === "CAP" && / LS /.test(rawLine)) {
 					scram = null;
+					unnest = createNestedBatches();
+				}
+
+				// sasl acknowledged again while connected starts a new exchange
+				if (command === "CAP" && / ACK .*[\s:]sasl(?=\s|$)/.test(rawLine)) {
+					scram = null;
 				}
 
 				// Servers offering both replay history the same way; prefer the
@@ -394,7 +405,9 @@ class Network {
 				}
 
 				try {
-					next();
+					if (unnest(message as Line)) {
+						next();
+					}
 				} catch (e: any) {
 					log.error(
 						`Dropped a ${String(command)} line from ${
@@ -415,6 +428,7 @@ class Network {
 			"draft/channel-rename", // https://ircv3.net/specs/extensions/channel-rename
 			"draft/account-registration", // https://ircv3.net/specs/extensions/account-registration
 			"draft/extended-isupport", // https://ircv3.net/specs/extensions/extended-isupport
+			"draft/metadata-2", // https://ircv3.net/specs/extensions/metadata
 		]);
 	}
 

@@ -2136,6 +2136,23 @@ part/quit messages where we don't load previews (adds a blank line otherwise) */
 	margin-left: 2px;
 }
 
+.network-icon {
+	width: 16px;
+	height: 16px;
+	margin-right: 6px;
+	flex-shrink: 0;
+	object-fit: contain;
+}
+
+.user-avatar {
+	width: 16px;
+	height: 16px;
+	margin-right: 4px;
+	border-radius: 50%;
+	object-fit: cover;
+	vertical-align: text-bottom;
+}
+
 #loading {
 	display: flex;
 	font-size: 14px;

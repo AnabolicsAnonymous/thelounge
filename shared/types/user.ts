@@ -6,4 +6,6 @@ export type SharedUser = {
 	nick: string;
 	lastMessage: number;
 	isBot: boolean;
+	account: string;
+	metadata?: Record<string, string>;
 };

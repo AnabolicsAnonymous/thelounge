@@ -37,6 +37,12 @@ interface ServerToClientEvents {
 
 	"channel:state": EventHandler<{chan: number; state: ChanState}>;
 	"channel:rename": EventHandler<{chan: number; name: string}>;
+	"channel:read": EventHandler<{
+		chan: number;
+		unread: number;
+		highlight: number;
+		firstUnread: number;
+	}>;
 
 	"change-password": EventHandler<{success: boolean; error?: any}>;
 
