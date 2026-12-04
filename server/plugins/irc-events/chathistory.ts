@@ -1,3 +1,4 @@
+import IrcFramework from "irc-framework";
 import type {IrcEventHandler} from "../../client";
 import type Chan from "../../models/chan";
 import type Msg from "../../models/msg";
@@ -7,6 +8,7 @@ import {ChanType} from "../../../shared/types/chan";
 
 // https://ircv3.net/specs/extensions/chathistory
 const PAGE_SIZE = 100;
+const TARGETS_LIMIT = 50;
 const REPLY_TIMEOUT = 30 * 1000;
 const HISTORY_TYPES = new Set([MessageType.MESSAGE, MessageType.ACTION, MessageType.NOTICE]);
 
@@ -14,12 +16,38 @@ export type OlderHistoryReply = (messages: Msg[], exhausted: boolean) => void;
 
 type Pending = {
 	older?: {reply: OlderHistoryReply; limit: number};
+	label?: string;
 	timer: ReturnType<typeof setTimeout>;
 };
 
 // Requests are answered in order, one batch each, so a FIFO per target is
-// enough to tell a scrollback page from a reconnect gap fill.
+// enough to tell a scrollback page from a reconnect gap fill. With
+// labeled-response the label decides instead, so a batch nobody asked for
+// (such as on-join playback) is never taken for a reply.
 const pendingByNetwork = new WeakMap<Network, Map<string, Pending[]>>();
+let labelCounter = 0;
+
+// Returns the label the command was sent with, if the server echoes labels
+function sendCommand(network: Network, ...params: string[]) {
+	const irc = network.irc!;
+
+	if (!irc.network.cap.isEnabled("labeled-response")) {
+		irc.raw("CHATHISTORY", ...params);
+		return undefined;
+	}
+
+	const message = new IrcFramework.Message("CHATHISTORY", ...params);
+	const label = `ch${(labelCounter = (labelCounter + 1) % 1e6)}`;
+	message.tags.label = label;
+	(irc.raw as (message: unknown) => void)(message);
+	return label;
+}
+
+function takePending(network: Network, target: string, label: unknown) {
+	const queue = pendingFor(network, target);
+	const index = queue.findIndex((entry) => entry.label === (label || undefined));
+	return index === -1 ? undefined : queue.splice(index, 1)[0];
+}
 
 // While an older page is being received its messages are collected here
 // instead of being appended to the live end of the channel.
@@ -93,13 +121,13 @@ function settle(entry: Pending | undefined, messages: Msg[] = [], received = 0) 
 
 function send(
 	network: Network,
-	chan: Chan,
+	target: string,
 	subcommand: string,
 	selector: string,
 	older?: OlderHistoryReply
 ) {
 	const limit = pageSize(network);
-	const queue = pendingFor(network, chan.name);
+	const queue = pendingFor(network, target);
 	const entry: Pending = {
 		older: older && {reply: older, limit},
 		timer: setTimeout(() => {
@@ -113,28 +141,48 @@ function send(
 	};
 
 	queue.push(entry);
-	network.irc!.raw("CHATHISTORY", subcommand, chan.name, selector, String(limit));
+	entry.label = sendCommand(network, subcommand, target, selector, String(limit));
+}
+
+// A bouncer replays through znc.in/playback instead
+function canFetchNewer(network: Network) {
+	return isUsable(network) && !network.irc!.network.cap.isEnabled("znc.in/playback");
 }
 
 // Fill whatever was missed while disconnected, or seed an empty window.
 export function requestNewerHistory(network: Network, chan: Chan) {
-	// A bouncer replays through znc.in/playback instead
-	if (
-		!isUsable(network) ||
-		!chan.isLoggable() ||
-		network.irc!.network.cap.isEnabled("znc.in/playback")
-	) {
+	if (!canFetchNewer(network) || !chan.isLoggable()) {
 		return;
 	}
 
 	const newest = chan.messages.findLast((m) => HISTORY_TYPES.has(m.type));
 
 	if (newest) {
-		send(network, chan, "AFTER", `timestamp=${newest.time.toISOString()}`);
+		send(network, chan.name, "AFTER", `timestamp=${newest.time.toISOString()}`);
 	} else {
-		send(network, chan, "LATEST", "*");
+		send(network, chan.name, "LATEST", "*");
 	}
 }
+
+// The newest message held on this network, roughly when we were last connected
+function lastSeen(network: Network) {
+	let newest = 0;
+
+	for (const chan of network.channels) {
+		// Lobby messages carry our own clock, not the server's
+		if (chan.type === ChanType.LOBBY) {
+			continue;
+		}
+
+		const msg = chan.messages.findLast((m) => HISTORY_TYPES.has(m.type));
+		newest = Math.max(newest, msg?.time.getTime() ?? 0);
+	}
+
+	return newest;
+}
+
+// A conversation target from a TARGETS reply we can safely send back as a parameter
+const TARGET_RE = /^[^\s:,*?][^\s,*?]*$/;
 
 // Ask the server for the page before the oldest message we hold. Returns
 // false when the server cannot provide one, so the caller answers right away.
@@ -146,9 +194,9 @@ export function requestOlderHistory(network: Network, chan: Chan, reply: OlderHi
 	const oldest = chan.messages.find((m) => HISTORY_TYPES.has(m.type));
 
 	if (oldest) {
-		send(network, chan, "BEFORE", `timestamp=${oldest.time.toISOString()}`, reply);
+		send(network, chan.name, "BEFORE", `timestamp=${oldest.time.toISOString()}`, reply);
 	} else {
-		send(network, chan, "LATEST", "*", reply);
+		send(network, chan.name, "LATEST", "*", reply);
 	}
 
 	return true;
@@ -170,6 +218,40 @@ export default <IrcEventHandler>function (irc, network) {
 		}
 	});
 
+	// The start of the TARGETS window we asked about, while waiting for the reply
+	let targetsSince: string | null = null;
+	let targetsLabel: string | undefined;
+
+	// Open the window as an incoming message would, with what storage still
+	// holds for it loaded first so the fetch starts after that and repeats nothing
+	async function fetchTarget(target: string, since: string) {
+		if (!canFetchNewer(network) || network.getChannel(target)) {
+			return;
+		}
+
+		// Too many windows: the replies land in the lobby, like live messages
+		if (!network.canAddChannel()) {
+			send(network, target, "AFTER", `timestamp=${since}`);
+			return;
+		}
+
+		const chan = client.createChannel({type: ChanType.QUERY, name: target});
+		client.emit("join", {
+			network: network.uuid,
+			chan: chan.getFilteredClone(true),
+			shouldOpen: false,
+			index: network.addChannel(chan),
+		});
+		client.save();
+		await chan.loadMessages(client, network);
+
+		if (chan.messages.some((m) => HISTORY_TYPES.has(m.type))) {
+			requestNewerHistory(network, chan);
+		} else if (canFetchNewer(network)) {
+			send(network, target, "AFTER", `timestamp=${since}`);
+		}
+	}
+
 	irc.on("registered", function () {
 		let delay = 500;
 
@@ -180,6 +262,56 @@ export default <IrcEventHandler>function (irc, network) {
 				delay += 500;
 			}
 		}
+
+		// Private chats that had messages while we were away and have no window
+		const since = lastSeen(network);
+
+		if (since > 0 && canFetchNewer(network)) {
+			targetsSince = new Date(since).toISOString();
+			// The server's clock may run ahead of ours, so look a day past now
+			const until = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+			targetsLabel = sendCommand(
+				network,
+				"TARGETS",
+				`timestamp=${targetsSince}`,
+				`timestamp=${until}`,
+				String(TARGETS_LIMIT)
+			);
+		}
+	});
+
+	irc.on("batch end draft/chathistory-targets", function (batch) {
+		if ((batch.label || undefined) !== targetsLabel) {
+			return;
+		}
+
+		const since = targetsSince;
+		targetsSince = null;
+
+		if (!since || !canFetchNewer(network) || !Array.isArray(batch.commands)) {
+			return;
+		}
+
+		let delay = 0;
+
+		for (const command of batch.commands.slice(0, TARGETS_LIMIT)) {
+			const [sub, target, time] = command.params ?? [];
+
+			if (
+				command.command !== "CHATHISTORY" ||
+				sub !== "TARGETS" ||
+				typeof time !== "string" ||
+				typeof target !== "string" ||
+				!TARGET_RE.test(target) ||
+				network.serverOptions.CHANTYPES.includes(target[0]) ||
+				target.toLowerCase() === irc.user.nick.toLowerCase() ||
+				network.getChannel(target)
+			) {
+				continue;
+			}
+
+			setTimeout(() => void fetchTarget(target, since), (delay += 500));
+		}
 	});
 
 	irc.on("batch start chathistory", function (batch) {
@@ -189,7 +321,7 @@ export default <IrcEventHandler>function (irc, network) {
 			return;
 		}
 
-		const entry = pendingFor(network, target).shift();
+		const entry = takePending(network, target, batch.label);
 		const chan = network.getChannel(target);
 
 		if (!entry) {
@@ -234,11 +366,12 @@ export default <IrcEventHandler>function (irc, network) {
 		const target = data.context?.[1];
 
 		if (typeof target === "string" && target) {
-			settle(pendingFor(network, target).shift());
+			settle(takePending(network, target, data.tags?.label));
 		}
 	});
 
 	irc.on("socket close", function () {
+		targetsSince = null;
 		const byTarget = pendingByNetwork.get(network);
 		pendingByNetwork.delete(network);
 		byTarget?.forEach((queue) => queue.forEach((entry) => settle(entry)));

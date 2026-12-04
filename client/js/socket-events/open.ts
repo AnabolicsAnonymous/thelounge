@@ -25,3 +25,18 @@ socket.on("open", function (id) {
 		}
 	}
 });
+
+// Read up to part of the window on another IRC client
+socket.on("channel:read", function (data) {
+	if (store.state.activeChannel?.channel.id === data.chan) {
+		return;
+	}
+
+	const channel = store.getters.findChannel(data.chan)?.channel;
+
+	if (channel) {
+		channel.unread = data.unread;
+		channel.highlight = data.highlight;
+		channel.firstUnread = data.firstUnread;
+	}
+});

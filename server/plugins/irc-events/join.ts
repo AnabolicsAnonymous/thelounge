@@ -96,7 +96,9 @@ export default <IrcEventHandler>function (irc, network) {
 		chan.pushMessage(client, msg);
 
 		const isBot = "bot" in (data.tags || {});
-		chan.setUser(new User({nick: data.nick, isBot}));
+		// extended-join
+		const account = typeof data.account === "string" ? data.account : "";
+		chan.setUser(new User({nick: data.nick, isBot, account}));
 		client.emit("users", {
 			chan: chan.id,
 		});

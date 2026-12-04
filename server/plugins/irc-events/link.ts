@@ -589,6 +589,24 @@ function fetch(uri: string, headers: Record<string, string>) {
 	return promise;
 }
 
+// Stores a remote image with the same fetch and address checks as previews, so
+// browsers never load it from the third party. Resolves to the storage URL.
+export async function storeRemoteImage(link: string) {
+	const url = Config.values.prefetch && Config.values.prefetchStorage && normalizeURL(link);
+	const res = url ? await fetch(url, {accept: "image/*"}) : null;
+	// Raster formats only: an SVG may carry script
+	const extension =
+		res && /^image\/(png|jpeg|gif|webp)$/.test(res.type) && mime.extension(res.type);
+
+	if (!res || !extension || res.size > Config.values.prefetchMaxImageSize * 1024) {
+		return null;
+	}
+
+	return new Promise<string | null>((resolve) =>
+		storage.store(res.data, extension, (uri) => resolve(uri || null))
+	);
+}
+
 function normalizeURL(link: string, baseLink?: string, disallowHttp = false) {
 	try {
 		const url = new URL(link, baseLink);

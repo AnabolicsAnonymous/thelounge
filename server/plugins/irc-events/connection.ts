@@ -5,6 +5,7 @@ import log from "../../log";
 import Msg from "../../models/msg";
 import Helper from "../../helper";
 import Config from "../../config";
+import {storeRemoteImage} from "./link";
 import {MessageType} from "../../../shared/types/msg";
 import {ChanType, ChanState} from "../../../shared/types/chan";
 
@@ -250,6 +251,16 @@ export default <IrcEventHandler>function (irc, network) {
 	});
 
 	irc.on("server options", function (data) {
+		// A later RPL_ISUPPORT can withdraw a token as "-TOKEN", which irc-framework
+		// stores as a token of its own; apply it here.
+		// https://modern.ircdocs.horse/#rplisupport-parameter
+		for (const key of Object.keys(data.options)) {
+			if (key.startsWith("-")) {
+				delete data.options[key];
+				delete data.options[key.slice(1)];
+			}
+		}
+
 		// irc-framework stores `true` for a PREFIX or CHANTYPES token sent without a value
 		if (!Array.isArray(data.options.PREFIX)) {
 			data.options.PREFIX = [];
@@ -257,9 +268,9 @@ export default <IrcEventHandler>function (irc, network) {
 
 		network.serverOptions.PREFIX.update(data.options.PREFIX);
 
-		if (Array.isArray(data.options.CHANTYPES)) {
-			network.serverOptions.CHANTYPES = data.options.CHANTYPES;
-		}
+		network.serverOptions.CHANTYPES = Array.isArray(data.options.CHANTYPES)
+			? data.options.CHANTYPES
+			: ["#", "&"];
 
 		network.serverOptions.NETWORK = data.options.NETWORK;
 		// supportsTag() takes the name without the leading '+' and consults the
@@ -283,8 +294,37 @@ export default <IrcEventHandler>function (irc, network) {
 				| undefined) ?? [];
 		network.serverOptions.MONITOR = parseMonitorLimit(data.options.MONITOR);
 		syncMonitorList();
+		updateIcon((irc.network.options as Record<string, unknown>)["DRAFT/ICON"]);
 		sendOptions();
 	});
+
+	// The draft/ICON token is shown only from the server's own preview
+	// storage, so browsers never contact a third party
+	let iconSource: string | null = null;
+
+	function updateIcon(source: unknown) {
+		const url = typeof source === "string" && source.length <= 512 ? source : null;
+
+		if (url === iconSource) {
+			return;
+		}
+
+		iconSource = url;
+		network.serverOptions.icon = "";
+
+		if (url) {
+			storeRemoteImage(url)
+				.then((uri) => {
+					if (uri && iconSource === url) {
+						network.serverOptions.icon = uri;
+						sendOptions();
+					}
+				})
+				.catch(() => {
+					// Unreachable or refused by the address checks: no icon
+				});
+		}
+	}
 
 	// cap-notify: features follow CAP NEW / CAP DEL while connected
 	irc.on("cap ack", sendOptions);
