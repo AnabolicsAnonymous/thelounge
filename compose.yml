@@ -1,0 +1,38 @@
+services:
+  app:
+    image: ghcr.io/anabolicsanonymous/thelounge:latest
+    restart: unless-stopped
+    ports:
+      - "${PORT:-9000}:9000"
+    volumes:
+      # Set THELOUNGE_DATA in .env to use an existing The Lounge folder.
+      - ${THELOUNGE_DATA:-config}:/var/opt/thelounge
+    # Set THELOUNGE_USER in .env if that folder belongs to another user, for example 99:100.
+    user: ${THELOUNGE_USER:-1000:1000}
+    environment:
+      THELOUNGE_MARIADB_HOST: db
+      THELOUNGE_MARIADB_PASSWORD: ${DB_PASSWORD:?run the command in the README to create .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 1m
+
+  db:
+    image: mariadb:11.8
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: thelounge
+      MARIADB_USER: thelounge
+      MARIADB_PASSWORD: ${DB_PASSWORD:?run the command in the README to create .env}
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes:
+      - db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  config:
+  db:

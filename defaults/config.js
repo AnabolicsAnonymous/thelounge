@@ -332,6 +332,12 @@ module.exports = {
 	//   multi-user instance may want it raised.
 	// - `ssl`: set to `true` to require TLS using the system CA store, or an
 	//   object of Node TLS options. Omit to connect without TLS.
+	//
+	// `host`, `user`, `password` and `database` can also be given in the
+	// environment, as `THELOUNGE_MARIADB_HOST`, `THELOUNGE_MARIADB_USER`,
+	// `THELOUNGE_MARIADB_PASSWORD` and `THELOUNGE_MARIADB_DATABASE`. Setting
+	// `THELOUNGE_MARIADB_HOST` also puts `mariadb` in `messageStorage` in place
+	// of `sqlite`.
 	mariadb: {
 		host: "localhost",
 		port: 3306,
