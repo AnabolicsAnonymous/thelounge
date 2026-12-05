@@ -55,6 +55,11 @@ const statementTimeout = (seconds: number) => `SET STATEMENT max_statement_time=
 const STATEMENT_TIMEOUT_PREFIX = statementTimeout(SEARCH_TIMEOUT_SECONDS);
 const CONTEXT_TIMEOUT_PREFIX = statementTimeout(CONTEXT_TIMEOUT_SECONDS);
 
+// Connect errors of a database that is still starting or not reachable yet.
+// checkConnection() keeps the code only in its message.
+const NOT_UP_YET =
+	/\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EHOSTDOWN|ENOTFOUND|EAI_AGAIN|ER_CONNECTION_TIMEOUT|ER_SOCKET_UNEXPECTED_CLOSE|ER_SOCKET_TIMEOUT|ER_GET_CONNECTION_TIMEOUT|ER_SERVER_SHUTDOWN)\b/;
+
 const ER_STATEMENT_TIMEOUT = 1969;
 const ER_DATA_TOO_LONG = 1406;
 
@@ -132,6 +137,7 @@ type SearchResultRow = StoredMessageRow & {
 class MariaDbMessageStorage implements SearchableMessageStorage {
 	static autoUpgradeMaxRows = AUTO_UPGRADE_MAX_ROWS;
 	static retryDelayMs = 10 * 1000;
+	static maxSearchesPerUser = 2;
 	static startupGraceMs = 60 * 1000;
 	static startupRetryMs = 5 * 1000;
 	// How long close() waits for queued writes. With pool.end()'s own 10s wait
@@ -150,6 +156,8 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	private pendingWrites = new Set<Promise<void>>();
 	private retryTimer?: NodeJS.Timeout;
 	private graceEnds = 0;
+	private searches = 0;
+	private wake?: () => void;
 
 	constructor(userName: string) {
 		this.userName = userName;
@@ -174,13 +182,20 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			() => {
 				this.isEnabled = !this.closed;
 			},
-			() => {
+			(e) => {
 				// A database that boots alongside the server is waited for: history
 				// is loaded once at start, and nothing received meanwhile is dropped.
-				if (!this.closed && Date.now() < this.graceEnds) {
+				if (this.waitsFor(e)) {
 					return new Promise<void>((resolve) => {
+						this.wake = resolve;
 						setTimeout(resolve, MariaDbMessageStorage.startupRetryMs);
-					}).then(() => this.start(delay));
+					}).then(() => {
+						if (!this.closed) {
+							return this.start(delay);
+						}
+
+						this.isEnabled = false;
+					});
 				}
 
 				this.isEnabled = false;
@@ -191,6 +206,16 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 					}, delay).unref();
 				}
 			}
+		);
+	}
+
+	// Only a database that is not up yet is worth waiting for; a wrong password
+	// or database name will not fix itself within the grace.
+	private waitsFor(e: unknown) {
+		return (
+			!this.closed &&
+			Date.now() < this.graceEnds &&
+			NOT_UP_YET.test(`${(e as any)?.code} ${(e as any)?.message}`)
 		);
 	}
 
@@ -209,7 +234,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		} catch (e: any) {
 			log.error(
 				`mariadb: ${e.message}. ` +
-					(Date.now() < this.graceEnds
+					(this.waitsFor(e)
 						? "Waiting for the database to come up."
 						: "MariaDB message storage is OFF: messages are not being " +
 						  "stored there. Retrying in the background.")
@@ -258,6 +283,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 
 		this.closed = true;
 		clearTimeout(this.retryTimer);
+		this.wake?.();
 
 		await this.ready.catch(() => undefined);
 
@@ -436,6 +462,9 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 
 		const limit = Config.values.maxHistory < 0 ? 100000 : Config.values.maxHistory;
 
+		// Playback asks the IRC server for what came after the newest row loaded here.
+		await this.flushed(pools, network, channel.name);
+
 		// `id` gives every loaded message a dbId to ask for its context later.
 		const rows = (await pools.read.query(
 			"SELECT id, msg, type, time, msgid FROM messages " +
@@ -468,9 +497,9 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		const anchorColumn = "id" in target ? "id" : "msgid";
 		const anchorValue = "id" in target ? target.id : target.msgid;
 
-		// A row id was read back from the table; a msgid can be a message that
-		// has only just arrived, such as a fresh mention.
-		if (!("id" in target)) {
+		// A row id was read back from the table, but what follows it can still be
+		// queued; so can a msgid, such as a fresh mention.
+		if (!("id" in target) || after > 0) {
 			await this.flushed(pools, network, channel.name);
 		}
 
@@ -545,12 +574,23 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			return {...query, results: [], pageSize: 0};
 		}
 
-		await acquireSearch();
+		// One user's searches may not take every slot; the client offers a retry.
+		if (this.searches >= MariaDbMessageStorage.maxSearchesPerUser) {
+			return {...query, results: [], pageSize: 0, partial: true};
+		}
+
+		this.searches++;
 
 		try {
-			return await this.searchIn(pools.read, query);
+			await acquireSearch();
+
+			try {
+				return await this.searchIn(pools.read, query);
+			} finally {
+				releaseSearch();
+			}
 		} finally {
-			releaseSearch();
+			this.searches--;
 		}
 	}
 
@@ -567,7 +607,16 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			// The backward walk times out exactly when the term is rare, which is
 			// when MATCH is cheap, so a timeout earns one fulltext retry.
 			if (out.partial && useFullText(query.searchTerm)) {
-				out = (await this.tryFullText(pool, query, maxResults)) ?? out;
+				const words = await this.tryFullText(pool, query, maxResults);
+
+				if (words && words.rows.length > 0) {
+					out = words;
+				} else {
+					// MATCH misses a term that sits inside a word, so finding nothing
+					// settles nothing: the walk gets its full time after all.
+					const walk = this.buildScopedSearch(query, maxResults, true);
+					out = await this.runSearch(pool, walk.sql, walk.params);
+				}
 			}
 		} else {
 			if (useFullText(query.searchTerm)) {
@@ -623,7 +672,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		}
 	}
 
-	private buildScopedSearch(query: SearchQuery, maxResults: number) {
+	private buildScopedSearch(query: SearchQuery, maxResults: number, patient = false) {
 		// Predicates in index order so the WHERE is one range on the index.
 		let sql =
 			`SELECT ${SEARCH_COLUMNS} FROM messages FORCE INDEX (user_network_channel_time) ` +
@@ -645,10 +694,13 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		sql += " ORDER BY time DESC, id DESC LIMIT ?";
 		params.push(maxResults);
 
-		return {
-			sql: statementTimeout(MariaDbMessageStorage.scopedSearchTimeoutSeconds) + sql,
-			params,
-		};
+		// Cut short only when a full-text retry can pick up from there.
+		const timeout =
+			useFullText(query.searchTerm) && !patient
+				? MariaDbMessageStorage.scopedSearchTimeoutSeconds
+				: SEARCH_TIMEOUT_SECONDS;
+
+		return {sql: statementTimeout(timeout) + sql, params};
 	}
 
 	// Whole-network and whole-account search, and the fallback for a scoped scan
@@ -949,7 +1001,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		const result = (await pools.write.query(sql, params)) as {affectedRows: number};
 
 		if (result.affectedRows > 0) {
-			await this.deleteOrphanedReactions(pools.write);
+			await this.deleteOrphanedReactions(pools);
 		}
 
 		return result.affectedRows;
@@ -958,8 +1010,10 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	// Sweeps reactions whose message is gone. Matching on what remains rather
 	// than on what was deleted keeps reactions whose msgid another row still
 	// carries, and a reaction's own time says nothing about its message's age.
-	private async deleteOrphanedReactions(pool: Pool) {
-		await pool.query(
+	private async deleteOrphanedReactions(pools: Pools) {
+		// Reactions are written at once; their message may still be queued.
+		await pools.writer.drained();
+		await pools.write.query(
 			"DELETE r FROM reactions r " +
 				"LEFT JOIN messages m ON m.user = r.user AND m.network = r.network " +
 				"AND m.channel = r.channel AND m.msgid = r.target " +

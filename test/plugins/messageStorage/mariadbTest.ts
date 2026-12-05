@@ -422,6 +422,72 @@ describe.skipIf(!enabled)("MariaDB schema upgrade", function () {
 		}
 	});
 
+	it("does not wait for a database that refuses the login", async function () {
+		const denied = Object.assign(new Error("Access denied for user"), {
+			code: "ER_ACCESS_DENIED_ERROR",
+			errno: 1045,
+		});
+		const connectStub = sinon.stub(mariadb, "createConnection");
+		connectStub.onFirstCall().rejects(denied);
+		connectStub.callThrough();
+		const errorStub = sinon.stub(log, "error");
+		const original = MariaDbMessageStorage.retryDelayMs;
+		MariaDbMessageStorage.retryDelayMs = 100;
+		Config.values.mariadb = testConfig;
+		const s = new MariaDbMessageStorage("upgrader");
+		const n = {uuid: net} as Network;
+
+		try {
+			s.enable();
+			const started = Date.now();
+			expect(await s.getMessages(n, {name: "#denied"} as Chan, () => 0)).to.be.empty;
+			expect(Date.now() - started).to.be.below(MariaDbMessageStorage.startupRetryMs);
+			const logged = errorStub.args.map((a) => String(a[0])).join("\n");
+			expect(logged).to.include("ER_ACCESS_DENIED_ERROR");
+			expect(logged).to.include("storage is OFF");
+			expect(logged).to.not.include("Waiting for the database");
+
+			for (let i = 0; i < 100 && !s.isEnabled; i++) {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+
+			expect(s.isEnabled).to.be.true;
+		} finally {
+			await s.close();
+			MariaDbMessageStorage.retryDelayMs = original;
+			connectStub.restore();
+			errorStub.restore();
+		}
+	});
+
+	it("stops waiting for the database as soon as it is closed", async function () {
+		const refused = Object.assign(new Error("connect ECONNREFUSED"), {code: "ECONNREFUSED"});
+		const connectStub = sinon.stub(mariadb, "createConnection").rejects(refused);
+		const errorStub = sinon.stub(log, "error");
+		Config.values.mariadb = testConfig;
+		const s = new MariaDbMessageStorage("upgrader");
+		const n = {uuid: net} as Network;
+
+		try {
+			s.enable();
+			const write = s.index(
+				n,
+				{name: "#never"} as Chan,
+				new Msg({type: MessageType.MESSAGE, text: "lost", time: new Date(1)} as any)
+			);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(errorStub.args.join("\n")).to.include("Waiting for the database");
+
+			const started = Date.now();
+			await s.close();
+			await write;
+			expect(Date.now() - started).to.be.below(1000);
+		} finally {
+			connectStub.restore();
+			errorStub.restore();
+		}
+	});
+
 	it("upgrades with `thelounge storage upgrade`", async function () {
 		const conn = await mariadb.createConnection(testConfig);
 		const upgradeHome = fs.mkdtempSync(path.join(os.tmpdir(), "lounge-upgrade-"));
@@ -949,8 +1015,18 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 
 	it("writes a burst in a few statements and keeps its order", async function () {
 		const chan = {name: "#burst"} as Chan;
-		const queries = sinon.spy(pools.write, "query");
-		const connections = sinon.spy(pools.write, "getConnection");
+		const getConnection = pools.write.getConnection.bind(pools.write);
+		let statements = 0;
+		const connections = sinon.stub(pools.write, "getConnection").callsFake(async () => {
+			const conn = await getConnection();
+			return {
+				query(sql: string, values: unknown[]) {
+					statements++;
+					return conn.query<unknown>(sql, values);
+				},
+				release: () => conn.release(),
+			} as unknown as mariadb.PoolConnection;
+		});
 
 		try {
 			// One millisecond for all of them: only the row ids order them.
@@ -961,9 +1037,8 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 			expect(await texts(store, chan.name)).to.deep.equal(
 				Array.from({length: 500}, (_, i) => `b${i}`)
 			);
-			expect(queries.callCount + connections.callCount).to.be.below(20);
+			expect(statements).to.be.within(1, 10);
 		} finally {
-			queries.restore();
 			connections.restore();
 			await store.deleteChannel(network, chan);
 		}
@@ -976,12 +1051,22 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 			errno: 45009,
 			code: "ER_SOCKET_UNEXPECTED_CLOSE",
 		});
+		const getConnection = pools.write.getConnection.bind(pools.write);
+		let failed = 0;
 		const connect = sinon.stub(pools.write, "getConnection");
 		connect.onFirstCall().rejects(lost);
+		// The INSERT is lost on the second connection.
+		connect.onSecondCall().callsFake(async () => {
+			const conn = await getConnection();
+			return {
+				query() {
+					failed++;
+					return Promise.reject(lost);
+				},
+				release: () => conn.release(),
+			} as unknown as mariadb.PoolConnection;
+		});
 		connect.callThrough();
-		const query = sinon.stub(pools.write, "query");
-		query.onFirstCall().rejects(lost);
-		query.callThrough();
 		const errorStub = sinon.stub(log, "error");
 		const infoStub = sinon.stub(log, "info");
 		const retry = MessageWriter.retryMinMs;
@@ -990,11 +1075,12 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 		try {
 			await store.index(network, chan, message("survives", 1));
 			expect(await texts(store, chan.name)).to.deep.equal(["survives"]);
+			expect(failed).to.equal(1);
+			expect(connect.callCount).to.equal(3);
 			expect(errorStub.args.join("\n")).to.include("will be retried");
 		} finally {
 			MessageWriter.retryMinMs = retry;
 			connect.restore();
-			query.restore();
 			errorStub.restore();
 			infoStub.restore();
 			await store.deleteChannel(network, chan);
@@ -1005,6 +1091,8 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 		const chan = {name: "#refused"} as Chan;
 		const errorStub = sinon.stub(log, "error");
 		const bad = (text: string) => message(text, 2, {type: "t".repeat(40)});
+		const interval = MessageWriter.logIntervalMs;
+		MessageWriter.logIntervalMs = 100;
 
 		try {
 			const results = await Promise.allSettled([
@@ -1016,10 +1104,14 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 
 			expect(results.map((r) => r.status)).to.deep.equal(Array(4).fill("fulfilled"));
 			expect(await texts(store, chan.name)).to.deep.equal(["first", "second"]);
-			expect(errorStub.callCount).to.equal(1);
-			expect(String(errorStub.firstCall.args[0])).to.include("ER_DATA_TOO_LONG");
-			expect(String(errorStub.firstCall.args[0])).to.not.include("secret");
+			await sleep(150);
+			const logged = errorStub.args.map((a) => String(a[0]));
+			const counts = logged.map((line) => Number(/refused (\d+) message/.exec(line)?.[1]));
+			expect(counts.reduce((a, b) => a + b, 0)).to.equal(2);
+			expect(logged.join("\n")).to.include("ER_DATA_TOO_LONG");
+			expect(logged.join("\n")).to.not.include("secret");
 		} finally {
+			MessageWriter.logIntervalMs = interval;
 			errorStub.restore();
 			await store.deleteChannel(network, chan);
 		}
@@ -1206,10 +1298,13 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 			const search = (searchTerm: string) =>
 				store.search({searchTerm, networkUuid: network.uuid, channelName: chan, offset: 0});
 
-			// No token MATCH can use: the cut-short walk is reported as partial.
-			const short = await search("zq");
-			expect(short.results).to.be.empty;
-			expect(short.partial).to.be.true;
+			// No token MATCH can use, so nothing to fall back to: the walk gets the
+			// whole search limit and finishes.
+			for (const term of ["zq", "the", "c++"]) {
+				const short = await search(term);
+				expect(short.results, term).to.be.empty;
+				expect(short.partial, term).to.be.false;
+			}
 
 			// MATCH answers a term nobody said at once, and that answer is complete.
 			const rare = await search("zzqqxxyy");
