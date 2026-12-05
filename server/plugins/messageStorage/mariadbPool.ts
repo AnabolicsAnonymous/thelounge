@@ -1,6 +1,7 @@
 import mariadb from "mariadb";
 
 import Config from "../../config";
+import {MessageWriter} from "./mariadbWriter";
 
 // One process-wide pair of pools rather than one per user: mariadb's
 // `minimumIdle` defaults to `connectionLimit`, so per-user pools would hold
@@ -9,9 +10,9 @@ import Config from "../../config";
 // Writes get their own pool so that no amount of searching or history loading
 // can make a message INSERT queue behind reads. Reference counted because
 // close() is per storage and the last one out ends the pools.
-export type Pools = {read: mariadb.Pool; write: mariadb.Pool};
+export type Pools = {read: mariadb.Pool; write: mariadb.Pool; writer: MessageWriter};
 
-// On top of connectionLimit, which is all for reads. Inserts are single rows.
+// On top of connectionLimit, which is all for reads. One per writer lane.
 export const WRITE_CONNECTIONS = 2;
 
 let pools: Pools | undefined;
@@ -41,9 +42,11 @@ function createPool(connectionLimit: number, acquireTimeout: number) {
 export function acquirePools(): Pools {
 	if (!pools) {
 		// Waiting out a stalled server beats losing a write or a history load.
+		const write = createPool(WRITE_CONNECTIONS, 120000);
 		pools = {
-			write: createPool(WRITE_CONNECTIONS, 120000),
+			write,
 			read: createPool(Math.max(1, Config.values.mariadb.connectionLimit), 120000),
+			writer: new MessageWriter(write, WRITE_CONNECTIONS),
 		};
 	}
 
@@ -67,6 +70,7 @@ export async function releasePools(): Promise<void> {
 	const ending = pools;
 	pools = undefined;
 	setupPromise = undefined;
+	ending.writer.stop();
 
 	await Promise.all([ending.read.end(), ending.write.end()]);
 }
