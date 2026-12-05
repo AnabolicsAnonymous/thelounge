@@ -1,11 +1,32 @@
 import socket from "../socket";
 import {store} from "../store";
 
+// Channels asked for in the last second, and whether they changed again since.
+const asked = new Map<number, boolean>();
+
+// A netsplit ending sends one "users" per join; ask once a second at most.
+function requestNames(chan: number) {
+	if (asked.has(chan)) {
+		asked.set(chan, true);
+		return;
+	}
+
+	asked.set(chan, false);
+	socket.emit("names", {target: chan});
+
+	setTimeout(() => {
+		const again = asked.get(chan);
+		asked.delete(chan);
+
+		if (again) {
+			requestNames(chan);
+		}
+	}, 1000);
+}
+
 socket.on("users", function (data) {
 	if (store.state.activeChannel && store.state.activeChannel.channel.id === data.chan) {
-		return socket.emit("names", {
-			target: data.chan,
-		});
+		return requestNames(data.chan);
 	}
 
 	const channel = store.getters.findChannel(data.chan);

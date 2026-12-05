@@ -1125,6 +1125,13 @@ function initializeClient(
 				return;
 			}
 
+			// The query is sent back with every answer, so it stays small.
+			if (typeof query.searchTerm !== "string" || query.searchTerm.length > 1000) {
+				return;
+			}
+
+			query = _.pick(query, ["searchTerm", "networkUuid", "channelName", "offset", "before"]);
+
 			// partial, not empty: an empty page tells the client it has reached the
 			// end of the history and hides the pager for good. A failure is not
 			// the end of anything, and the user needs to be able to retry.
@@ -1197,7 +1204,10 @@ function initializeClient(
 					chan: target,
 					requestId,
 					anchorDbId: null,
-					anchorMsgid: typeof data.msgid === "string" ? data.msgid : undefined,
+					anchorMsgid:
+						typeof data.msgid === "string" && data.msgid.length <= 512
+							? data.msgid
+							: undefined,
 					messages: [],
 					error,
 				};

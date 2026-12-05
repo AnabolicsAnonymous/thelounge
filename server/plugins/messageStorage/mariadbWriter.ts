@@ -14,11 +14,16 @@ export type MessageRow = [
 	text: string | null
 ];
 
+// `after` is an id every row of the statement is above, if it landed.
+type Unsure = {after: unknown};
+
 type Queued = {
 	values: MessageRow;
 	bytes: number;
 	owner: object;
 	done: () => void;
+	// Shared by the rows of a statement whose connection died before it answered.
+	unsure?: Unsure;
 };
 
 type Lane = {
@@ -27,15 +32,25 @@ type Lane = {
 	running: boolean;
 	// Settles once every row queued so far on this lane has.
 	tail: Promise<void>;
+	// Rows per statement; halved while statements fail.
+	limit: number;
+	// An id at or above every row this lane has stored and below any it stores
+	// next; undefined when it has to be asked for.
+	after?: unknown;
 };
 
 const INSERT = "INSERT INTO messages(user, network, channel, time, type, msg, msgid, text) VALUES ";
 const ROW_PLACEHOLDERS = "(?, ?, ?, ?, ?, ?, ?, ?)";
 
+const ER_NET_PACKET_TOO_LARGE = 1153;
+
 // Errors that say nothing about the rows themselves: the database is down,
-// restarting, out of space, read-only or busy. The rows wait and go again.
+// restarting, out of space, read-only or busy, or the table or the grants on it
+// are not what they should be. No row could go in, so they wait and go again.
 const RETRY_ERRNOS = new Set([
-	1021, 1037, 1040, 1041, 1053, 1114, 1203, 1205, 1213, 1290, 1836, 1927, 1969, 4031, 45028,
+	1021, 1030, 1036, 1037, 1040, 1041, 1044, 1047, 1049, 1053, 1054, 1114, 1135, 1142, 1143, 1146,
+	1158, 1159, 1160, 1161, 1180, 1203, 1205, 1206, 1213, 1290, 1317, 1364, 1412, 1615, 1637, 1792,
+	1836, 1874, 1927, 1932, 1969, 4031, 45028,
 ]);
 
 function isTransient(e: any): boolean {
@@ -45,6 +60,11 @@ function isTransient(e: any): boolean {
 		// Node's own socket errors carry a negative errno.
 		(typeof e?.errno === "number" && e.errno < 0)
 	);
+}
+
+// The connection went away mid-statement, so the server may have committed it.
+function lostInFlight(e: any): boolean {
+	return e?.fatal === true || (typeof e?.errno === "number" && e.errno < 0);
 }
 
 // Never the message: driver errors quote the statement's values.
@@ -72,9 +92,9 @@ export class MessageWriter {
 	static maxBatchBytes = 2 * 1024 * 1024;
 	// Messages are truncated to this before they are queued.
 	static maxRowBytes = 256 * 1024;
-	// Some 50,000 ordinary messages, minutes of backlog at hundreds a second,
-	// and on the order of 100 MB of heap once JavaScript's overhead is counted.
-	static maxQueuedBytes = 32 * 1024 * 1024;
+	// Some 200,000 ordinary messages, enough for a bouncer's playback burst, and
+	// on the order of 400 MB of heap once JavaScript's overhead is counted.
+	static maxQueuedBytes = 128 * 1024 * 1024;
 	// Charged per row on top of its payload for the arrays and closures.
 	static rowOverheadBytes = 300;
 	static retryMinMs = 500;
@@ -89,6 +109,8 @@ export class MessageWriter {
 	private lastRetryLog = 0;
 	private lastRejectLog = 0;
 	private rejectedSinceLog = 0;
+	private rejectReason = "";
+	private rejectTimer?: NodeJS.Timeout;
 	// Set while the queue is full; cleared once it drains to half.
 	private overflowDropped: number | null = null;
 
@@ -98,6 +120,7 @@ export class MessageWriter {
 			writing: [],
 			running: false,
 			tail: Promise.resolve(),
+			limit: Infinity,
 		}));
 	}
 
@@ -128,20 +151,13 @@ export class MessageWriter {
 			return Promise.resolve();
 		}
 
-		if (this.overflowDropped !== null) {
-			log.error(
-				`mariadb: storing messages again; ${this.overflowDropped} were dropped because ` +
-					"the database could not keep up"
-			);
-			this.overflowDropped = null;
-		}
-
 		const lane = this.laneFor(values[0], values[1], values[2]);
 		let done!: () => void;
 		const written = new Promise<void>((resolve) => (done = resolve));
 
 		lane.queue.push({values, bytes: cost, owner, done});
-		lane.tail = written;
+		// Chained, not replaced: discard() can settle the last row before earlier ones.
+		lane.tail = lane.tail.then(() => written);
 		this.queuedBytes += cost;
 		this.queuedRows++;
 
@@ -155,6 +171,11 @@ export class MessageWriter {
 	// Settles once every row of this channel queued before the call has.
 	settled(user: string, network: string, channel: string): Promise<void> {
 		return this.laneFor(user, network, channel).tail;
+	}
+
+	// Settles once every row queued before the call has, on every lane.
+	drained(): Promise<void> {
+		return Promise.all(this.lanes.map((lane) => lane.tail)).then(() => undefined);
 	}
 
 	// Gives up on an owner's rows that have not been sent yet. Returns how many
@@ -184,6 +205,16 @@ export class MessageWriter {
 		for (const lane of this.lanes) {
 			this.finish(lane.queue.splice(0));
 		}
+
+		this.logRejected();
+
+		if (this.overflowDropped) {
+			log.error(
+				`mariadb: ${this.overflowDropped} messages were dropped because the database ` +
+					"could not keep up"
+			);
+			this.overflowDropped = null;
+		}
 	}
 
 	private laneFor(user: string, network: string, channel: string) {
@@ -195,6 +226,18 @@ export class MessageWriter {
 			this.queuedBytes -= row.bytes;
 			this.queuedRows--;
 			row.done();
+		}
+
+		if (
+			this.overflowDropped !== null &&
+			!this.stopped &&
+			this.queuedBytes <= MessageWriter.maxQueuedBytes / 2
+		) {
+			log.error(
+				`mariadb: storing messages again; ${this.overflowDropped} were dropped because ` +
+					"the database could not keep up"
+			);
+			this.overflowDropped = null;
 		}
 	}
 
@@ -253,32 +296,81 @@ export class MessageWriter {
 		}
 
 		// Taken only now, so everything that queued during the wait joins in.
-		const batch = this.take(lane);
+		let batch = this.take(lane);
 		lane.writing = batch;
 
 		try {
-			// Everything waiting was discarded meanwhile.
+			const sent = batch[0]?.unsure;
+
+			if (sent) {
+				// A statement lands whole or not at all, so its first row answers
+				// for the rest, wherever they are in the queue by now.
+				let landed: boolean;
+
+				try {
+					landed = await isStored(conn, batch[0]);
+				} catch (e) {
+					lane.queue.unshift(...batch);
+					return e;
+				}
+
+				const rows = [...batch, ...lane.queue].filter((row) => row.unsure === sent);
+
+				if (landed) {
+					lane.queue = lane.queue.filter((row) => row.unsure !== sent);
+					batch = batch.filter((row) => row.unsure !== sent);
+					lane.writing = batch;
+					lane.after = undefined;
+					this.finish(rows);
+				} else {
+					rows.forEach((row) => (row.unsure = undefined));
+				}
+			}
+
+			// Everything waiting was discarded meanwhile, or had already landed.
 			if (batch.length === 0) {
 				return undefined;
 			}
 
 			try {
-				await insert(conn, batch);
-				this.finish(batch);
-				return undefined;
+				lane.after ??= await lastId(conn);
 			} catch (e) {
-				if (isTransient(e)) {
-					lane.queue.unshift(...batch);
-					return e;
+				lane.queue.unshift(...batch);
+				return e;
+			}
+
+			if (batch.length > 1) {
+				try {
+					await insert(conn, batch);
+					lane.limit = Infinity;
+					lane.after = undefined;
+					this.finish(batch);
+					return undefined;
+				} catch (e) {
+					if (isTransient(e)) {
+						// Smaller next time, in case the statement itself is what fails
+						// (over max_allowed_packet).
+						lane.limit = batch.length >> 1;
+						markUnsure(batch, e, lane.after);
+						lane.queue.unshift(...batch);
+						return e;
+					}
 				}
 			}
 
 			// One bad row fails the whole statement; find it so the rest are kept.
 			for (let i = 0; i < batch.length; i++) {
 				try {
-					await insert(conn, [batch[i]]);
+					const {insertId} = await insert(conn, [batch[i]]);
+					lane.limit = Infinity;
+					lane.after = insertId || undefined;
 				} catch (e) {
-					if (isTransient(e)) {
+					// Too large on its own: no smaller statement can carry it.
+					if (
+						isTransient(e) &&
+						(e as {errno?: number})?.errno !== ER_NET_PACKET_TOO_LARGE
+					) {
+						markUnsure([batch[i]], e, lane.after);
 						lane.queue.unshift(...batch.slice(i));
 						return e;
 					}
@@ -302,7 +394,7 @@ export class MessageWriter {
 
 		while (
 			rows < lane.queue.length &&
-			rows < MessageWriter.maxBatchRows &&
+			rows < Math.min(lane.limit, MessageWriter.maxBatchRows) &&
 			(rows === 0 || bytes + lane.queue[rows].bytes <= MessageWriter.maxBatchBytes)
 		) {
 			bytes += lane.queue[rows].bytes;
@@ -314,18 +406,56 @@ export class MessageWriter {
 
 	private rejected(e: unknown) {
 		this.rejectedSinceLog++;
+		this.rejectReason = describe(e);
+		const wait = this.lastRejectLog + MessageWriter.logIntervalMs - Date.now();
 
-		if (Date.now() - this.lastRejectLog < MessageWriter.logIntervalMs) {
+		if (wait > 0 && !this.stopped) {
+			this.rejectTimer ??= setTimeout(() => this.logRejected(), wait).unref();
+			return;
+		}
+
+		this.logRejected();
+	}
+
+	private logRejected() {
+		clearTimeout(this.rejectTimer);
+		this.rejectTimer = undefined;
+
+		if (this.rejectedSinceLog === 0) {
 			return;
 		}
 
 		log.error(
 			`mariadb: the database refused ${this.rejectedSinceLog} message(s), which were ` +
-				`dropped and will be missing from history: ${describe(e)}`
+				`dropped and will be missing from history: ${this.rejectReason}`
 		);
 		this.lastRejectLog = Date.now();
 		this.rejectedSinceLog = 0;
 	}
+}
+
+function markUnsure(rows: Queued[], e: unknown, after: unknown) {
+	if (lostInFlight(e)) {
+		const sent = {after};
+		rows.forEach((row) => (row.unsure = sent));
+	}
+}
+
+async function lastId(conn: PoolConnection): Promise<unknown> {
+	const rows: {id: unknown}[] = await conn.query("SELECT MAX(id) AS id FROM messages");
+	return rows[0]?.id ?? 0;
+}
+
+// Only above the id taken before the statement went out: the same line may
+// have been stored earlier, by a bot repeating itself or a bouncer's replay.
+async function isStored(conn: PoolConnection, row: Queued) {
+	const found = await conn.query(
+		"SELECT 1 FROM messages WHERE user = ? AND network = ? AND channel = ? AND time = ? " +
+			"AND type = ? AND msg = ? AND id > ? LIMIT 1",
+		[...row.values.slice(0, 6), row.unsure?.after ?? 0]
+	);
+
+	return found.length > 0;
 }
 
 function insert(conn: PoolConnection, rows: Queued[]) {
