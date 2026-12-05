@@ -41,6 +41,8 @@ import type {
 	AuthPerformData,
 } from "../shared/types/socket-events";
 import {ChanType} from "../shared/types/chan";
+import {MessageType} from "../shared/types/msg";
+import Msg from "./models/msg";
 import {
 	LockedSharedConfiguration,
 	SharedConfiguration,
@@ -491,6 +493,48 @@ function indexRequest(_req: Request, res: Response) {
 	}
 }
 
+// Per socket. Input is counted in lines: room for a pasted block, then a few
+// lines a second. Older history is a page per scroll.
+const INPUT_BURST_LINES = 300;
+const INPUT_LINES_PER_SECOND = 4;
+const MORE_BURST = 30;
+const MORE_PER_SECOND = 10;
+const MAX_MORE_IN_FLIGHT = 2;
+const MORE_SLOT_TIMEOUT_MS = 60 * 1000;
+// Every event of a socket together; a page sends far fewer than this.
+const EVENT_BURST = 500;
+const EVENTS_PER_SECOND = 50;
+const FLOOD_REFUSALS_PER_SECOND = 500;
+
+// Lets an event through while the bucket can pay its cost; refills up to burst.
+function tokenBucket(burst: number, perSecond: number) {
+	let tokens = burst;
+	let last = Date.now();
+
+	return (cost = 1) => {
+		const now = Date.now();
+		tokens = Math.min(burst, tokens + ((now - last) / 1000) * perSecond);
+		last = now;
+
+		if (tokens < cost) {
+			return false;
+		}
+
+		tokens -= cost;
+		return true;
+	};
+}
+
+function lineCount(text: string) {
+	let lines = 1;
+
+	for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+		lines++;
+	}
+
+	return lines;
+}
+
 function initializeClient(
 	socket: Socket,
 	client: Client,
@@ -523,9 +567,64 @@ function initializeClient(
 		process.nextTick(() => client.clientDetach(socket.id));
 	});
 
+	// A refused event costs no history, IRC or database work. Past this many
+	// refusals in one second the socket is not a person, and it is dropped.
+	let floodSecond = 0;
+	let floodRefusals = 0;
+
+	const refuse = () => {
+		const second = Math.floor(Date.now() / 1000);
+
+		if (second !== floodSecond) {
+			floodSecond = second;
+			floodRefusals = 0;
+		}
+
+		if (++floodRefusals === FLOOD_REFUSALS_PER_SECOND) {
+			log.warn(`Disconnecting a socket of ${client.name}: it is flooding the server`);
+			socket.disconnect(true);
+		}
+	};
+
+	const eventAllowance = tokenBucket(EVENT_BURST, EVENTS_PER_SECOND);
+
+	socket.use((_packet, next) => {
+		if (eventAllowance()) {
+			next();
+		} else {
+			refuse();
+		}
+	});
+
+	const inputAllowance = tokenBucket(INPUT_BURST_LINES, INPUT_LINES_PER_SECOND);
+	let inputRefused = false;
+
 	socket.on("input", (data) => {
-		if (_.isPlainObject(data) && typeof data.text === "string") {
+		if (!_.isPlainObject(data) || typeof data.text !== "string") {
+			return;
+		}
+
+		// Charged per line; the first token is taken before the lines are
+		// counted, so a flood of huge texts is refused without reading them.
+		if (inputAllowance(1) && inputAllowance(lineCount(data.text) - 1)) {
+			inputRefused = false;
 			client.input(data);
+			return;
+		}
+
+		refuse();
+
+		const target = inputRefused ? false : client.find(data.target);
+		inputRefused = true;
+
+		if (target) {
+			target.chan.pushMessage(
+				client,
+				new Msg({
+					type: MessageType.ERROR,
+					text: `You are sending messages too quickly (at most ${INPUT_BURST_LINES} lines at once), so some were not sent.`,
+				})
+			);
 		}
 	});
 
@@ -649,13 +748,54 @@ function initializeClient(
 		});
 	});
 
-	socket.on("more", (data) => {
-		if (_.isPlainObject(data)) {
-			const history = client.more(data, (older) => socket.emit("more", older));
+	const moreAllowance = tokenBucket(MORE_BURST, MORE_PER_SECOND);
+	let moreInFlight = 0;
 
-			if (history !== null) {
-				socket.emit("more", history);
+	socket.on("more", (data) => {
+		if (!_.isPlainObject(data)) {
+			return;
+		}
+
+		const target = client.find(data.target);
+
+		if (!target) {
+			return;
+		}
+
+		if (moreInFlight >= MAX_MORE_IN_FLIGHT || !moreAllowance()) {
+			refuse();
+			// The client keeps its "load more" button disabled until it hears back.
+			socket.emit("more", {
+				chan: target.chan.id,
+				messages: [],
+				totalMessages: target.chan.messages.length,
+			});
+			return;
+		}
+
+		// With a known target, null means a page was asked of the IRC server.
+		moreInFlight++;
+		let held = true;
+
+		const release = () => {
+			if (held) {
+				held = false;
+				moreInFlight--;
 			}
+		};
+
+		// A page the IRC server never finishes must not keep its slot for good.
+		const expiry = setTimeout(release, MORE_SLOT_TIMEOUT_MS).unref();
+		const history = client.more(data, (older) => {
+			clearTimeout(expiry);
+			release();
+			socket.emit("more", older);
+		});
+
+		if (history !== null) {
+			clearTimeout(expiry);
+			release();
+			socket.emit("more", history);
 		}
 	});
 
@@ -973,6 +1113,10 @@ function initializeClient(
 			socket.emit("setting:all", clientSettings);
 		});
 
+		// One of each at a time per socket; the client only ever waits on its latest.
+		let searching = false;
+		let loadingContext = false;
+
 		socket.on("search", (query) => {
 			// The payload is whatever the socket sent, and it is dereferenced below
 			// (and spread into the failure response), so it has to be an object
@@ -981,6 +1125,24 @@ function initializeClient(
 				return;
 			}
 
+			// partial, not empty: an empty page tells the client it has reached the
+			// end of the history and hides the pager for good. A failure is not
+			// the end of anything, and the user needs to be able to retry.
+			const unanswered = () =>
+				socket.emit("search:results", {
+					...query,
+					results: [],
+					pageSize: 0,
+					partial: true,
+				});
+
+			if (searching) {
+				refuse();
+				unanswered();
+				return;
+			}
+
+			searching = true;
 			client
 				.search(query)
 				.then((results) => {
@@ -991,15 +1153,10 @@ function initializeClient(
 					// failing statement plus its bound parameters, i.e. the search
 					// term and the user's message text.
 					log.error(`Search failed for ${client.name}: ${e.sqlMessage ?? e.message}`);
-					// partial, not empty: an empty page tells the client it has reached the
-					// end of the history and hides the pager for good. A failure is not
-					// the end of anything, and the user needs to be able to retry.
-					socket.emit("search:results", {
-						...query,
-						results: [],
-						pageSize: 0,
-						partial: true,
-					});
+					unanswered();
+				})
+				.finally(() => {
+					searching = false;
 				});
 		});
 
@@ -1034,6 +1191,26 @@ function initializeClient(
 				return;
 			}
 
+			// The client shows a spinner until an answer arrives, failure included.
+			const unanswered = (error: string) => {
+				const failure: MessageContextResponseWithError = {
+					chan: target,
+					requestId,
+					anchorDbId: null,
+					anchorMsgid: typeof data.msgid === "string" ? data.msgid : undefined,
+					messages: [],
+					error,
+				};
+				socket.emit("msg:context", failure);
+			};
+
+			if (loadingContext) {
+				refuse();
+				unanswered("Another message is still loading. Try again in a moment.");
+				return;
+			}
+
+			loadingContext = true;
 			client
 				.getContext({...data, requestId, target})
 				.then((context) => {
@@ -1045,17 +1222,10 @@ function initializeClient(
 					// parameters, i.e. the user's own message text.
 					const reason = e.sqlMessage ?? e.message;
 					log.error(`Fetching message context failed for ${client.name}: ${reason}`);
-
-					// The client shows a spinner until an answer arrives, failure included.
-					const failure: MessageContextResponseWithError = {
-						chan: target,
-						requestId,
-						anchorDbId: null,
-						anchorMsgid: typeof data.msgid === "string" ? data.msgid : undefined,
-						messages: [],
-						error: "The server could not read the history around that message.",
-					};
-					socket.emit("msg:context", failure);
+					unanswered("The server could not read the history around that message.");
+				})
+				.finally(() => {
+					loadingContext = false;
 				});
 		});
 

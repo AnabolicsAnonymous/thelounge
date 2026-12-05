@@ -326,7 +326,7 @@ function switchConfig(update: boolean) {
 	}
 
 	if (Config.values.messageStorage.includes("mariadb")) {
-		log.info("Done. config.js already uses mariadb.");
+		log.info("Done. MariaDB is already the message storage.");
 		return;
 	}
 

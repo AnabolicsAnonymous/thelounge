@@ -36,6 +36,10 @@ describe("Server", function () {
 				return;
 			}
 
+			if (args.length > 0 && args[0].startsWith("Disconnecting a socket")) {
+				return;
+			}
+
 			// eslint-disable-next-line no-console
 			console.error(`Unhandled log.warn in server tests: ${args.join(" ")}`);
 		});
@@ -349,6 +353,194 @@ describe("Server", function () {
 					expect(data.reaction).to.equal("r8");
 					expect(data.removed).to.be.true;
 					resolve();
+				});
+			}));
+
+		function limitsNetwork() {
+			const chan = new Chan({name: "#limits", type: ChanType.CHANNEL});
+			chan.messages = [new Msg({text: "hi"} as any)];
+			return {chan, network: {uuid: "limits-net", channels: [chan], serverOptions: {}}};
+		}
+
+		it("should refuse input past the allowance and say so once", () =>
+			new Promise<void>((resolve) => {
+				const {chan, network} = limitsNetwork();
+				const input = sinon.stub(Client.prototype, "input");
+				const notices: string[] = [];
+
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+				socket.on("init", () => {
+					probe!.networks.push(network as any);
+
+					for (let i = 0; i < 400; i++) {
+						socket.emit("input", {target: chan.id, text: `line ${i}`});
+					}
+
+					socket.emit("sessions:get");
+				});
+				socket.on("msg", (data) => notices.push(data.msg.text));
+				socket.on("sessions:list", () => {
+					probe!.networks.splice(probe!.networks.indexOf(network as any), 1);
+					input.restore();
+					expect(input.callCount).to.be.within(300, 304);
+					expect(input.firstCall.args[0].text).to.equal("line 0");
+					expect(notices).to.have.lengthOf(1);
+					expect(notices[0]).to.include("too quickly");
+					resolve();
+				});
+			}));
+
+		it("should count a paste by its lines", () =>
+			new Promise<void>((resolve) => {
+				const input = sinon.stub(Client.prototype, "input");
+
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+				socket.on("init", () => {
+					socket.emit("input", {target: -1, text: Array(250).fill("x").join("\n")});
+					socket.emit("input", {target: -1, text: Array(100).fill("y").join("\n")});
+					socket.emit("sessions:get");
+				});
+				socket.on("sessions:list", () => {
+					input.restore();
+					expect(input.args.map((args) => String(args[0].text).length)).to.deep.equal([
+						499,
+					]);
+					resolve();
+				});
+			}));
+
+		it("should disconnect a socket that floods the server", () =>
+			new Promise<void>((resolve) => {
+				const input = sinon.stub(Client.prototype, "input");
+
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+				socket.on("init", () => {
+					for (let i = 0; i < 1000; i++) {
+						socket.emit("input", {target: -1, text: "flood"});
+					}
+				});
+				socket.on("disconnect", (reason) => {
+					input.restore();
+					expect(reason).to.equal("io server disconnect");
+					expect(input.callCount).to.be.below(310);
+					resolve();
+				});
+			}));
+
+		it("should answer a second search while one runs without starting it", () =>
+			new Promise<void>((resolve) => {
+				let finish!: (value: any) => void;
+				const search = sinon
+					.stub(Client.prototype, "search")
+					.callsFake(() => new Promise((done) => (finish = done)));
+				const answers: {searchTerm: string; partial?: boolean}[] = [];
+				const query = (searchTerm: string) => ({
+					searchTerm,
+					networkUuid: "n",
+					channelName: "#c",
+					offset: 0,
+				});
+
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+				socket.on("init", () => {
+					socket.emit("search", query("first"));
+					socket.emit("search", query("second"));
+				});
+				socket.on("search:results", (response) => {
+					answers.push(response);
+
+					if (answers.length === 1) {
+						expect(answers[0]).to.deep.include({searchTerm: "second", partial: true});
+						finish({...query("first"), results: [], pageSize: 0});
+						return;
+					}
+
+					search.restore();
+					expect(search.callCount).to.equal(1);
+					expect(answers[1].searchTerm).to.equal("first");
+					resolve();
+				});
+			}));
+
+		it("should answer a second context request while one runs without starting it", () =>
+			new Promise<void>((resolve) => {
+				const context = sinon
+					.stub(Client.prototype, "getContext")
+					.callsFake(() => new Promise(() => {}));
+
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+				socket.on("init", () => {
+					socket.emit("msg:context", {target: 1, requestId: 1, dbId: 5} as any);
+					socket.emit("msg:context", {target: 1, requestId: 2, dbId: 6} as any);
+				});
+				socket.on("msg:context", (response: any) => {
+					context.restore();
+					expect(context.callCount).to.equal(1);
+					expect(response.requestId).to.equal(2);
+					expect(response.messages).to.be.empty;
+					expect(response.error).to.include("still loading");
+					resolve();
+				});
+			}));
+
+		it("should answer older history requests past the in-flight cap at once", () =>
+			new Promise<void>((resolve) => {
+				const {chan, network} = limitsNetwork();
+				const later: ((history: any) => void)[] = [];
+				const more = sinon.stub(Client.prototype, "more").callsFake((_data, reply) => {
+					later.push(reply!);
+					return null;
+				});
+				const answers: any[] = [];
+
+				socket.on("auth:start", () => {
+					socket.emit("auth:perform", {user: "probe", token: rawToken});
+				});
+				socket.on("init", () => {
+					probe!.networks.push(network as any);
+
+					for (let i = 0; i < 4; i++) {
+						socket.emit("more", {target: chan.id, lastId: -1});
+					}
+
+					socket.emit("sessions:get");
+				});
+				socket.on("sessions:list", () => {
+					expect(more.callCount).to.equal(2);
+					expect(answers).to.have.lengthOf(2);
+					expect(answers[0]).to.deep.equal({
+						chan: chan.id,
+						messages: [],
+						totalMessages: 1,
+					});
+					later.forEach((reply) =>
+						reply({
+							chan: chan.id,
+							messages: [],
+							totalMessages: 1,
+							serverHistoryExhausted: true,
+						})
+					);
+				});
+				socket.on("more", (data) => {
+					answers.push(data);
+
+					if (answers.length === 4) {
+						probe!.networks.splice(probe!.networks.indexOf(network as any), 1);
+						more.restore();
+						expect(answers[3].serverHistoryExhausted).to.be.true;
+						resolve();
+					}
 				});
 			}));
 

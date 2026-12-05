@@ -34,8 +34,10 @@ try {
 // Create packages/package.json
 try {
 	createPackagesFolder();
+	// A home that was set up earlier passes the step above without a write.
+	fs.accessSync(Config.getHomePath(), fs.constants.W_OK);
 } catch (e: any) {
-	if (e.code !== "EACCES" && e.code !== "EPERM") {
+	if (!["EACCES", "EPERM", "EROFS"].includes(e.code)) {
 		throw e;
 	}
 
