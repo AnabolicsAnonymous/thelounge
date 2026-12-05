@@ -17,6 +17,7 @@ import {MessageType} from "../../../shared/types/msg";
 import SqliteMessageStorage from "../../../server/plugins/messageStorage/sqlite";
 import MariaDbMessageStorage, {useFullText} from "../../../server/plugins/messageStorage/mariadb";
 import {channelKey} from "../../../server/plugins/messageStorage/mariadbSchema";
+import {MessageWriter} from "../../../server/plugins/messageStorage/mariadbWriter";
 
 // These tests need a live MariaDB. Point them at one with:
 //   THELOUNGE_TEST_MARIADB=1 (plus the usual host/user/... env vars below)
@@ -905,6 +906,321 @@ describe.skipIf(!enabled)("MariaDbMessageStorage integrity", function () {
 			await store.deleteChannel(network, chan);
 		}
 	});
+});
+
+describe.skipIf(!enabled)("MariaDB message writer", function () {
+	const network = {uuid: "44444444-5555-6666-7777-888888888888"} as Network;
+	let store: MariaDbMessageStorage;
+	let pools: {read: mariadb.Pool; write: mariadb.Pool};
+	let id = 0;
+	const nextID = () => id++;
+	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+	function message(text: string, time: number, extra: Record<string, unknown> = {}) {
+		return new Msg({
+			type: MessageType.MESSAGE,
+			text,
+			time: new Date(time),
+			from: {nick: "bob", mode: ""},
+			...extra,
+		} as any);
+	}
+
+	async function texts(s: MariaDbMessageStorage, name: string) {
+		return (await s.getMessages(network, {name} as Chan, nextID)).map((m) => m.text);
+	}
+
+	// Takes every write connection, so nothing queued can be written meanwhile.
+	async function holdWrites() {
+		return [await pools.write.getConnection(), await pools.write.getConnection()];
+	}
+
+	beforeAll(async function () {
+		Config.values.mariadb = testConfig;
+		store = new MariaDbMessageStorage("writer");
+		store.enable();
+		await store.deleteChannel(network, {name: "#setup"} as Chan);
+		pools = (store as any).pools;
+	});
+
+	afterAll(async function () {
+		await store.close();
+	});
+
+	it("writes a burst in a few statements and keeps its order", async function () {
+		const chan = {name: "#burst"} as Chan;
+		const queries = sinon.spy(pools.write, "query");
+		const connections = sinon.spy(pools.write, "getConnection");
+
+		try {
+			// One millisecond for all of them: only the row ids order them.
+			await Promise.all(
+				Array.from({length: 500}, (_, i) => store.index(network, chan, message(`b${i}`, 5)))
+			);
+
+			expect(await texts(store, chan.name)).to.deep.equal(
+				Array.from({length: 500}, (_, i) => `b${i}`)
+			);
+			expect(queries.callCount + connections.callCount).to.be.below(20);
+		} finally {
+			queries.restore();
+			connections.restore();
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("keeps messages through a dropped connection and retries them", async function () {
+		const chan = {name: "#flaky"} as Chan;
+		const lost = Object.assign(new Error("socket has unexpectedly been closed"), {
+			fatal: true,
+			errno: 45009,
+			code: "ER_SOCKET_UNEXPECTED_CLOSE",
+		});
+		const connect = sinon.stub(pools.write, "getConnection");
+		connect.onFirstCall().rejects(lost);
+		connect.callThrough();
+		const query = sinon.stub(pools.write, "query");
+		query.onFirstCall().rejects(lost);
+		query.callThrough();
+		const errorStub = sinon.stub(log, "error");
+		const infoStub = sinon.stub(log, "info");
+		const retry = MessageWriter.retryMinMs;
+		MessageWriter.retryMinMs = 20;
+
+		try {
+			await store.index(network, chan, message("survives", 1));
+			expect(await texts(store, chan.name)).to.deep.equal(["survives"]);
+			expect(errorStub.args.join("\n")).to.include("will be retried");
+		} finally {
+			MessageWriter.retryMinMs = retry;
+			connect.restore();
+			query.restore();
+			errorStub.restore();
+			infoStub.restore();
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("drops only the row the database refuses, and logs it without its text", async function () {
+		const chan = {name: "#refused"} as Chan;
+		const errorStub = sinon.stub(log, "error");
+		const bad = (text: string) => message(text, 2, {type: "t".repeat(40)});
+
+		try {
+			const results = await Promise.allSettled([
+				store.index(network, chan, message("first", 1)),
+				store.index(network, chan, bad("secret words")),
+				store.index(network, chan, message("second", 3)),
+				store.index(network, chan, bad("more secret words")),
+			]);
+
+			expect(results.map((r) => r.status)).to.deep.equal(Array(4).fill("fulfilled"));
+			expect(await texts(store, chan.name)).to.deep.equal(["first", "second"]);
+			expect(errorStub.callCount).to.equal(1);
+			expect(String(errorStub.firstCall.args[0])).to.include("ER_DATA_TOO_LONG");
+			expect(String(errorStub.firstCall.args[0])).to.not.include("secret");
+		} finally {
+			errorStub.restore();
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("truncates an oversized line instead of losing it or its neighbours", async function () {
+		const chan = {name: "#huge"} as Chan;
+		const warnStub = sinon.stub(log, "warn");
+
+		try {
+			await Promise.all([
+				store.index(network, chan, message("x".repeat(9 * 1024 * 1024), 1)),
+				store.index(network, chan, message("neighbour", 2)),
+			]);
+
+			const stored = await texts(store, chan.name);
+			expect(stored).to.have.lengthOf(2);
+			expect(stored[0].endsWith(" [truncated]")).to.be.true;
+			expect(stored[0].length).to.be.below(MessageWriter.maxRowBytes);
+			expect(stored[1]).to.equal("neighbour");
+		} finally {
+			warnStub.restore();
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("says when the queue is full, and how many it dropped once it drains", async function () {
+		const chan = {name: "#full"} as Chan;
+		const errorStub = sinon.stub(log, "error");
+		const cap = MessageWriter.maxQueuedBytes;
+		MessageWriter.maxQueuedBytes = 20 * 1000;
+		const held = await holdWrites();
+		const writes: Promise<void>[] = [];
+
+		try {
+			for (let i = 0; i < 100; i++) {
+				writes.push(store.index(network, chan, message(`q${i}`, i)));
+			}
+
+			await sleep(50);
+			expect(errorStub.args.join("\n")).to.include("DROPPED");
+			expect(errorStub.callCount).to.equal(1);
+
+			for (const conn of held.splice(0)) {
+				await conn.release();
+			}
+
+			await Promise.all(writes);
+			const stored = (await texts(store, chan.name)).length;
+			expect(stored).to.be.within(10, 99);
+
+			await store.index(network, chan, message("after", 1000));
+			expect(String(errorStub.lastCall.args[0])).to.include(`${100 - stored} were dropped`);
+		} finally {
+			MessageWriter.maxQueuedBytes = cap;
+
+			for (const conn of held) {
+				await conn.release();
+			}
+
+			await Promise.allSettled(writes);
+			errorStub.restore();
+			await store.deleteChannel(network, chan);
+		}
+	});
+
+	it("logs how many messages it could not write before shutting down", async function () {
+		const chan = {name: "#shutdown"} as Chan;
+		const s = new MariaDbMessageStorage("shutdown");
+		s.enable();
+		await s.deleteChannel(network, chan);
+		const errorStub = sinon.stub(log, "error");
+		const drain = MariaDbMessageStorage.writeDrainTimeoutMs;
+		MariaDbMessageStorage.writeDrainTimeoutMs = 200;
+		const held = await holdWrites();
+
+		try {
+			const writes = Array.from({length: 30}, (_, i) =>
+				s.index(network, chan, message(`s${i}`, i))
+			);
+			await s.close();
+			await Promise.all(writes);
+
+			const logged = errorStub.args.join("\n");
+			expect(logged).to.include("30 messages for shutdown were NOT written");
+		} finally {
+			MariaDbMessageStorage.writeDrainTimeoutMs = drain;
+
+			for (const conn of held) {
+				await conn.release();
+			}
+
+			errorStub.restore();
+		}
+
+		await sleep(200);
+		const rows = (await pools.read.query(
+			"SELECT COUNT(*) AS c FROM messages WHERE user = 'shutdown'"
+		)) as {c: bigint}[];
+		expect(Number(rows[0].c)).to.equal(0);
+	}, 60000);
+
+	it("sees a message that is still queued when redacting or clearing its channel", async function () {
+		const chan = {name: "#pending"} as Chan;
+		const pending: Promise<void>[] = [];
+
+		for (let i = 0; i < 20; i++) {
+			pending.push(store.index(network, chan, message(`said ${i}`, i, {msgid: `p${i}`})));
+			pending.push(store.redactMessage(network, chan, `p${i}`));
+		}
+
+		await Promise.all(pending);
+		const stored = await store.getMessages(network, chan, nextID);
+		expect(stored.filter((m) => !m.redacted).map((m) => m.text)).to.be.empty;
+
+		for (let i = 0; i < 20; i++) {
+			pending.push(store.index(network, chan, message(`late ${i}`, 100 + i)));
+			pending.push(store.deleteChannel(network, chan));
+		}
+
+		await Promise.all(pending);
+		expect(await texts(store, chan.name)).to.be.empty;
+	});
+
+	it("runs at most half the read connections' worth of searches at once", async function () {
+		const original = pools.read.query.bind(pools.read);
+		let running = 0;
+		let most = 0;
+		const query = sinon.stub(pools.read, "query").callsFake(async (sql: any, params: any) => {
+			running++;
+			most = Math.max(most, running);
+
+			try {
+				await sleep(30);
+				return (await original(sql, params)) as unknown;
+			} finally {
+				running--;
+			}
+		});
+
+		try {
+			await Promise.all(
+				Array.from({length: 6}, () =>
+					store.search({
+						searchTerm: "nothing",
+						networkUuid: network.uuid,
+						channelName: "#nowhere",
+						offset: 0,
+					})
+				)
+			);
+			expect(most).to.equal(testConfig.connectionLimit / 2);
+		} finally {
+			query.restore();
+		}
+	});
+
+	it("bounds a slow search in one channel and falls back to the full-text index", async function () {
+		const chan = "#big";
+		const conn = await mariadb.createConnection(testConfig);
+		const limit = MariaDbMessageStorage.scopedSearchTimeoutSeconds;
+
+		try {
+			for (let batch = 0; batch < 20; batch++) {
+				const rows = Array.from({length: 1000}, (_, i) => {
+					const text = `ordinary chatter number ${batch * 1000 + i}`;
+					return [
+						"writer",
+						network.uuid,
+						chan,
+						batch * 1000 + i,
+						JSON.stringify({text}),
+						text,
+					];
+				});
+				await conn.query(
+					"INSERT INTO messages (user, network, channel, time, type, msg, text) VALUES " +
+						rows.map(() => "(?, ?, ?, ?, 'message', ?, ?)").join(", "),
+					rows.flat()
+				);
+			}
+
+			MariaDbMessageStorage.scopedSearchTimeoutSeconds = 0.001;
+			const search = (searchTerm: string) =>
+				store.search({searchTerm, networkUuid: network.uuid, channelName: chan, offset: 0});
+
+			// No token MATCH can use: the cut-short walk is reported as partial.
+			const short = await search("zq");
+			expect(short.results).to.be.empty;
+			expect(short.partial).to.be.true;
+
+			// MATCH answers a term nobody said at once, and that answer is complete.
+			const rare = await search("zzqqxxyy");
+			expect(rare.results).to.be.empty;
+			expect(rare.partial).to.be.false;
+		} finally {
+			MariaDbMessageStorage.scopedSearchTimeoutSeconds = limit;
+			await conn.query("DELETE FROM messages WHERE user = 'writer' AND channel = ?", [chan]);
+			await conn.end();
+		}
+	}, 60000);
 });
 
 // sqlite -> MariaDB migration, run last: it starts from no tables.

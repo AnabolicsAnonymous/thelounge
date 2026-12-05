@@ -13,6 +13,7 @@ import type {Reaction} from "../../../shared/types/reaction";
 import Network from "../../models/network";
 import {SearchQuery, SearchResponse} from "../../../shared/types/storage";
 import {acquirePools, releasePools, setupOnce, Pools} from "./mariadbPool";
+import {MessageWriter} from "./mariadbWriter";
 import {
 	AUTO_UPGRADE_MAX_ROWS,
 	channelKey,
@@ -85,9 +86,32 @@ const UNLIMITED_DELETE_LIMIT = 100000000;
 // message's INSERT landed.
 const REACTION_ORPHAN_GRACE_MS = 60 * 1000;
 
-// How long close() waits for queued writes. The shutdown timer in server.ts
-// allows for it.
-export const WRITE_DRAIN_TIMEOUT_MS = 30 * 1000;
+const TRUNCATED_MARKER = " [truncated]";
+
+// Across every user, searches hold at most half the read connections, so a
+// history load always finds one free.
+let searchesRunning = 0;
+const searchWaiters: (() => void)[] = [];
+
+async function acquireSearch() {
+	if (searchesRunning < Math.max(1, Math.floor(Config.values.mariadb.connectionLimit / 2))) {
+		searchesRunning++;
+		return;
+	}
+
+	// The slot is handed over by releaseSearch, so the count stays as it is.
+	await new Promise<void>((resolve) => searchWaiters.push(resolve));
+}
+
+function releaseSearch() {
+	const next = searchWaiters.shift();
+
+	if (next) {
+		next();
+	} else {
+		searchesRunning--;
+	}
+}
 
 type StoredMessageRow = {
 	id?: number;
@@ -110,6 +134,11 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	static retryDelayMs = 10 * 1000;
 	static startupGraceMs = 60 * 1000;
 	static startupRetryMs = 5 * 1000;
+	// How long close() waits for queued writes. With pool.end()'s own 10s wait
+	// for running statements it stays inside the 45s shutdown timer in server.ts.
+	static writeDrainTimeoutMs = 30 * 1000;
+	// A walk back through one channel past this falls back to MATCH.
+	static scopedSearchTimeoutSeconds = 2;
 
 	isEnabled: boolean;
 	userName: string;
@@ -234,11 +263,29 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 
 		// Ending the pools would reject every write still waiting for a connection.
 		let timer: NodeJS.Timeout | undefined;
-		await Promise.race([
-			Promise.allSettled([...this.pendingWrites]),
-			new Promise((resolve) => (timer = setTimeout(resolve, WRITE_DRAIN_TIMEOUT_MS))),
+		const drained = await Promise.race([
+			Promise.allSettled([...this.pendingWrites]).then(() => true),
+			new Promise<boolean>(
+				(resolve) =>
+					(timer = setTimeout(
+						() => resolve(false),
+						MariaDbMessageStorage.writeDrainTimeoutMs
+					))
+			),
 		]);
 		clearTimeout(timer);
+
+		if (!drained && this.pools) {
+			const {dropped, writing} = this.pools.writer.discard(this);
+
+			if (dropped + writing > 0) {
+				log.error(
+					`mariadb: gave up waiting for the database at shutdown: ${dropped} messages for ` +
+						`${this.userName} were NOT written` +
+						(writing ? `, and ${writing} more were still being written` : "")
+				);
+			}
+		}
 
 		this.isEnabled = false;
 
@@ -272,8 +319,15 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		return this.isEnabled ? this.pools : undefined;
 	}
 
+	// Resolves once the row is committed, or once the writer has dropped it and
+	// said so in the log.
 	index(network: Network, channel: Chan, msg: Msg) {
 		return this.track(this.insertMessage(network, channel, msg));
+	}
+
+	// Messages still queued for a channel, so a statement about it sees them.
+	private flushed(pools: Pools, network: Network, name: string) {
+		return pools.writer.settled(this.userName, network.uuid, channelKey(name));
 	}
 
 	private async insertMessage(network: Network, channel: Chan, msg: Msg) {
@@ -296,7 +350,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			}
 
 			return newMsg;
-		}, {});
+		}, {}) as {text?: string};
 
 		// An over-long msgid would fail the whole INSERT under STRICT_TRANS_TABLES;
 		// losing the msgid costs this line its reactions, not the line itself.
@@ -309,19 +363,38 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			msgid = null;
 		}
 
-		await pools.write.query(
-			"INSERT INTO messages(user, network, channel, time, type, msg, msgid, text) " +
-				"VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-			[
-				this.userName,
-				network.uuid,
-				channelKey(channel.name),
-				msg.time.getTime(),
-				msg.type,
-				JSON.stringify(clonedMsg),
-				msgid,
-				msg.text ?? null,
-			]
+		const key = channelKey(channel.name);
+		const fixed = Buffer.byteLength(this.userName + key + (msgid ?? "")) + 100;
+		let text = msg.text ?? null;
+		let blob = JSON.stringify(clonedMsg);
+		let bytes = fixed + Buffer.byteLength(blob) + Buffer.byteLength(text ?? "");
+
+		// The text is stored twice, in the blob and in `text`. Halved until the row
+		// fits, so no statement can approach max_allowed_packet.
+		if (bytes > MessageWriter.maxRowBytes && msg.text) {
+			for (let keep = msg.text.length >> 1; ; keep >>= 1) {
+				text = msg.text.slice(0, keep).replace(/[\uD800-\uDBFF]$/, "") + TRUNCATED_MARKER;
+				clonedMsg.text = text;
+				blob = JSON.stringify(clonedMsg);
+				bytes = fixed + Buffer.byteLength(blob) + Buffer.byteLength(text);
+
+				if (bytes <= MessageWriter.maxRowBytes || keep === 0) {
+					break;
+				}
+			}
+
+			log.warn(`mariadb: truncated an oversized message in ${channel.name} to store it`);
+		}
+
+		if (bytes > MessageWriter.maxRowBytes) {
+			log.warn(`mariadb: not storing an oversized message in ${channel.name}`);
+			return;
+		}
+
+		await pools.writer.add(
+			[this.userName, network.uuid, key, msg.time.getTime(), msg.type, blob, msgid, text],
+			bytes,
+			this
 		);
 	}
 
@@ -334,6 +407,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 
 		const key = [this.userName, network.uuid, channelKey(channel.name)];
 
+		await this.flushed(pools, network, channel.name);
 		await pools.write.query(
 			"DELETE FROM messages WHERE user = ? AND network = ? AND channel = ?",
 			key
@@ -393,6 +467,12 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		const chanName = channelKey(channel.name);
 		const anchorColumn = "id" in target ? "id" : "msgid";
 		const anchorValue = "id" in target ? target.id : target.msgid;
+
+		// A row id was read back from the table; a msgid can be a message that
+		// has only just arrived, such as a fresh mention.
+		if (!("id" in target)) {
+			await this.flushed(pools, network, channel.name);
+		}
 
 		const anchorRows = (await pool.query(
 			CONTEXT_TIMEOUT_PREFIX +
@@ -465,7 +545,16 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			return {...query, results: [], pageSize: 0};
 		}
 
-		const pool = pools.read;
+		await acquireSearch();
+
+		try {
+			return await this.searchIn(pools.read, query);
+		} finally {
+			releaseSearch();
+		}
+	}
+
+	private async searchIn(pool: Pool, query: SearchQuery): Promise<SearchResponse> {
 		const maxResults = 100;
 		const scoped = Boolean(query.networkUuid && query.channelName);
 
@@ -556,7 +645,10 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		sql += " ORDER BY time DESC, id DESC LIMIT ?";
 		params.push(maxResults);
 
-		return {sql: STATEMENT_TIMEOUT_PREFIX + sql, params};
+		return {
+			sql: statementTimeout(MariaDbMessageStorage.scopedSearchTimeoutSeconds) + sql,
+			params,
+		};
 	}
 
 	// Whole-network and whole-account search, and the fallback for a scoped scan
@@ -621,9 +713,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			}
 
 			// "We gave up" is reported as such, not as an error or as "nothing".
-			log.warn(
-				`mariadb: search exceeded ${SEARCH_TIMEOUT_SECONDS}s and was cancelled, returning a partial result`
-			);
+			log.debug("mariadb: a search ran out of time and was cancelled");
 
 			return {rows: [], partial: true};
 		}
@@ -734,6 +824,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 					return;
 				}
 
+				await this.flushed(pools, network, channel.name);
 				await pools.write.query(
 					"UPDATE messages SET text = '', msg = JSON_MERGE_PATCH(msg, ?) " +
 						"WHERE user = ? AND network = ? AND channel = ? AND msgid = ?",
@@ -756,6 +847,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			return;
 		}
 
+		await this.flushed(pools, network, oldName);
 		const conn = await pools.write.getConnection();
 		const where = "WHERE user = ? AND network = ? AND channel = ?";
 		const old = [this.userName, network.uuid, from];
