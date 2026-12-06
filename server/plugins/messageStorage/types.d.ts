@@ -61,7 +61,14 @@ export interface SearchableMessageStorage extends MessageStorage {
 	// Reactions arrive as their own TAGMSGs long after the message they point at,
 	// so they are kept beside the messages rather than merged into the stored
 	// blob, which would mean re-reading and rewriting a row per reaction.
-	addReaction(network: Network, channel: Channel, reaction: Reaction): Promise<void>;
+	// With requireMessage, nothing is stored unless the message itself is. Resolves
+	// to whether a row was added.
+	addReaction(
+		network: Network,
+		channel: Channel,
+		reaction: Reaction,
+		requireMessage?: boolean
+	): Promise<boolean>;
 
 	removeReaction(
 		network: Network,

@@ -20,7 +20,7 @@ import mariadb from "mariadb";
 import fs from "fs";
 import {
 	channelKey,
-	ensureSchema,
+	ensureSchemaBesideServer,
 	fitsChars,
 	MSGID_MAX_CHARS,
 } from "../server/plugins/messageStorage/mariadbSchema";
@@ -554,7 +554,10 @@ async function main() {
 
 	try {
 		if (!dryRun) {
-			await ensureSchema(conn, {fullText: true, log: (line) => console.log(line)});
+			await ensureSchemaBesideServer(conn, {
+				fullText: true,
+				log: (line) => console.log(line),
+			});
 		}
 
 		console.log(`\nmigrated history ends at ${new Date(historyEnd).toISOString()}`);

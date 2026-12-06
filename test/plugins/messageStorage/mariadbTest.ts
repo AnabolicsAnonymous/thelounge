@@ -5,7 +5,7 @@ import {spawn} from "child_process";
 import {DatabaseSync} from "node:sqlite";
 import {expect} from "chai";
 import {afterAll, beforeAll, describe, it} from "vitest";
-import mariadb from "mariadb";
+import mariadb, {type Connection, type Pool, type PoolConnection} from "mariadb";
 import sinon from "ts-sinon";
 
 import log from "../../../server/log";
@@ -220,7 +220,7 @@ describe.skipIf(!enabled)("MariaDB schema upgrade", function () {
 		}
 	});
 
-	async function identityColumns(conn: mariadb.Connection) {
+	async function identityColumns(conn: Connection) {
 		return (await conn.query(
 			"SELECT CONCAT(table_name, '.', column_name, ' ', collation_name, ' ', " +
 				"character_maximum_length) AS c FROM information_schema.columns " +
@@ -866,6 +866,36 @@ describe.skipIf(!enabled)("MariaDbMessageStorage integrity", function () {
 		}
 	});
 
+	it("stores a reaction that must point at a stored message only when it does", async function () {
+		const chan = {name: "#exists"} as Chan;
+		await store.deleteChannel(network, chan);
+		const react = (target: string) =>
+			store.addReaction(network, chan, {target, reaction: "+", nick: "x", time: 1}, true);
+
+		try {
+			await store.index(
+				network,
+				chan,
+				new Msg({
+					type: MessageType.MESSAGE,
+					text: "real",
+					time: new Date(10),
+					msgid: "real",
+				} as any)
+			);
+
+			expect(await react("real")).to.be.true;
+			expect(await react("real")).to.be.false;
+			expect(await react("invented")).to.be.false;
+
+			const got = await store.getReactions(network, chan, ["real", "invented"]);
+			expect(got.get("real")).to.have.lengthOf(1);
+			expect(got.has("invented")).to.be.false;
+		} finally {
+			await store.deleteChannel(network, chan);
+		}
+	});
+
 	it("dedupes a reaction nick case-insensitively and removes it in any case", async function () {
 		const chan = {name: "#nickcase"} as Chan;
 		await store.deleteChannel(network, chan);
@@ -935,8 +965,8 @@ describe.skipIf(!enabled)("MariaDbMessageStorage integrity", function () {
 		await store.deleteChannel(network, chan);
 
 		const internals = store as any;
-		const readPool: mariadb.Pool = internals.pools?.read ?? internals.pool;
-		const held: mariadb.PoolConnection[] = [];
+		const readPool: Pool = internals.pools?.read ?? internals.pool;
+		const held: PoolConnection[] = [];
 		const stray: Promise<unknown>[] = [];
 
 		for (;;) {
@@ -977,7 +1007,7 @@ describe.skipIf(!enabled)("MariaDbMessageStorage integrity", function () {
 describe.skipIf(!enabled)("MariaDB message writer", function () {
 	const network = {uuid: "44444444-5555-6666-7777-888888888888"} as Network;
 	let store: MariaDbMessageStorage;
-	let pools: {read: mariadb.Pool; write: mariadb.Pool};
+	let pools: {read: Pool; write: Pool};
 	let id = 0;
 	const nextID = () => id++;
 	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1025,7 +1055,7 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 					return conn.query<unknown>(sql, values);
 				},
 				release: () => conn.release(),
-			} as unknown as mariadb.PoolConnection;
+			} as unknown as PoolConnection;
 		});
 
 		try {
@@ -1064,7 +1094,7 @@ describe.skipIf(!enabled)("MariaDB message writer", function () {
 					return Promise.reject(lost);
 				},
 				release: () => conn.release(),
-			} as unknown as mariadb.PoolConnection;
+			} as unknown as PoolConnection;
 		});
 		connect.callThrough();
 		const errorStub = sinon.stub(log, "error");
@@ -1480,7 +1510,7 @@ function sourceRows(file: string): Row[] {
 
 describe.skipIf(!enabled)("migrate-sqlite-to-mariadb", function () {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lounge-migrate-src-"));
-	let conn: mariadb.Connection;
+	let conn: Connection;
 
 	async function destRows(user: string): Promise<Row[]> {
 		return (await conn.query(
@@ -1845,7 +1875,7 @@ describe.skipIf(!enabled)("history importers", function () {
 		"--database",
 		dbConfig.database,
 	];
-	let conn: mariadb.Connection;
+	let conn: Connection;
 
 	function script(name: string, args: string[]): Promise<Run> {
 		const child = spawn(
