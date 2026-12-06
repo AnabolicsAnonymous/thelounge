@@ -304,7 +304,7 @@ class Config {
 			try {
 				fs.mkdirSync(userLogsPath, {recursive: true, mode: 0o750});
 			} catch (e: any) {
-				log.error("Unable to create logs directory", e);
+				log.error(`Unable to create logs directory: ${String(e?.message)}`);
 			}
 		} else if (logsStat && logsStat.mode & 0o001) {
 			log.warn(

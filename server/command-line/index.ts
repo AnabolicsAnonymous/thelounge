@@ -41,10 +41,20 @@ try {
 		throw e;
 	}
 
+	let owner = "";
+
+	try {
+		const {uid, gid} = fs.statSync(Config.getHomePath());
+		owner = ` It belongs to ${uid}:${gid}; with Docker Compose, add THELOUNGE_USER=${uid}:${gid} to .env.`;
+	} catch {
+		// The message below is enough.
+	}
+
 	log.error(
 		`Cannot write to ${Config.getHomePath()}. It must be the folder of The Lounge ` +
 			`(with config.js and users in it) and belong to the user The Lounge runs as` +
-			(process.getuid ? ` (uid ${process.getuid()}).` : ".")
+			(process.getuid ? ` (uid ${process.getuid()}).` : ".") +
+			owner
 	);
 	process.exit(1);
 }
