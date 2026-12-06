@@ -2,7 +2,6 @@ import Config from "../config";
 import busboy, {BusboyHeaders} from "@fastify/busboy";
 import path from "path";
 import fs from "fs";
-import fileType from "file-type";
 import crypto from "crypto";
 import log from "../log";
 import contentDisposition from "content-disposition";
@@ -10,9 +9,19 @@ import type {Socket} from "socket.io";
 import {Request, Response} from "express";
 import NodeBuffer, {Buffer} from "buffer";
 
-const ASF_HEADER_GUID = Buffer.from([
-	0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c,
-]);
+// moduleResolution "node" cannot read file-type's exports map, so only what is used is typed
+type FileType = {
+	fileTypeFromBuffer(buffer: Uint8Array): Promise<{ext: string; mime: string} | undefined>;
+};
+
+// Prevent TypeScript from transforming import() into require() for ESM-only packages.
+/* eslint-disable @typescript-eslint/no-implied-eval, no-use-before-define */
+const importEsm = new Function("specifier", "return import(specifier)") as <T>(
+	specifier: string
+) => Promise<T>;
+/* eslint-enable @typescript-eslint/no-implied-eval, no-use-before-define */
+
+let fileTypeModule: Promise<FileType> | undefined;
 
 // Map of allowed mime types to their respecive default filenames
 // that will be rendered in browser without forcing them to be downloaded
@@ -21,7 +30,9 @@ const inlineContentDispositionTypes = {
 	"audio/midi": "audio.midi",
 	"audio/mpeg": "audio.mp3",
 	"audio/ogg": "audio.ogg",
+	"audio/wav": "audio.wav",
 	"audio/vnd.wave": "audio.wav",
+	"audio/flac": "audio.flac",
 	"audio/x-flac": "audio.flac",
 	"audio/x-m4a": "audio.m4a",
 	"image/bmp": "image.bmp",
@@ -311,14 +322,14 @@ class Uploader {
 			await handle.read(buffer, 0, 5120, 0);
 			await handle.close();
 
-			// file-type 16 loops forever on some ASF headers, and newer releases are
-			// ESM-only. ASF is never shown inline, so its generic type is enough.
-			if (buffer.subarray(0, ASF_HEADER_GUID.length).equals(ASF_HEADER_GUID)) {
-				return "application/vnd.ms-asf";
-			}
+			// a failed load is tried again on the next request instead of being kept
+			fileTypeModule ??= importEsm<FileType>("file-type").catch((e) => {
+				fileTypeModule = undefined;
+				throw e;
+			});
 
-			// returns {ext, mime} if found, null if not.
-			const file = await fileType.fromBuffer(buffer);
+			// returns {ext, mime} if found, undefined if not.
+			const file = await (await fileTypeModule).fileTypeFromBuffer(buffer);
 
 			// if a file type was detected correctly, return it
 			if (file) {

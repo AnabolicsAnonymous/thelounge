@@ -1,4 +1,4 @@
-import mariadb from "mariadb";
+import mariadb, {type Pool} from "mariadb";
 
 import Config from "../../config";
 import {MessageWriter} from "./mariadbWriter";
@@ -10,7 +10,7 @@ import {MessageWriter} from "./mariadbWriter";
 // Writes get their own pool so that no amount of searching or history loading
 // can make a message INSERT queue behind reads. Reference counted because
 // close() is per storage and the last one out ends the pools.
-export type Pools = {read: mariadb.Pool; write: mariadb.Pool; writer: MessageWriter};
+export type Pools = {read: Pool; write: Pool; writer: MessageWriter};
 
 // On top of connectionLimit, which is all for reads. One per writer lane.
 export const WRITE_CONNECTIONS = 2;

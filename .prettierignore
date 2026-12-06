@@ -14,6 +14,7 @@ test/fixtures/.thelounge/sts-policies.json
 *.sh
 *.opts
 *.txt
+*.tgz
 yarn.lock
 .gitignore
 .npmrc
