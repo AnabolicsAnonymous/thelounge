@@ -256,9 +256,8 @@ async function runMariaDbMigration(user: string | undefined, options: Record<str
 	}
 
 	log.info(
-		"This only reads the sqlite files, so The Lounge may keep running on sqlite meanwhile. " +
-			"Anything it logs after a user is copied is not included: for a complete move, stop " +
-			"The Lounge and run this again (it only copies what is new), then switch the config."
+		"This only reads the sqlite files. If The Lounge is still running on them, run this " +
+			"again after stopping it: it then copies only what arrived meanwhile."
 	);
 
 	let stop = false;
@@ -369,7 +368,9 @@ function switchConfig(update: boolean) {
 		return;
 	}
 
-	log.info(`Done. config.js now says: ${line} Restart The Lounge to use MariaDB.`);
+	log.info(
+		`Done. config.js now says ${line.replace(/,$/, "")}. Restart The Lounge to use MariaDB.`
+	);
 }
 
 function effectiveMessageStorage(file: string): string[] {
