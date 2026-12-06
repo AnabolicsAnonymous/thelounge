@@ -104,6 +104,11 @@ const upgradeToV2: {table: string; columns: [string, number][]; sql: string}[] =
 // rows boot leaves it to `thelounge storage upgrade` in a maintenance window.
 export const AUTO_UPGRADE_MAX_ROWS = 1000000;
 
+export const UPGRADE_PENDING_NOTICE =
+	"mariadb: the message tables are too large to upgrade to schema version 2 while " +
+	"The Lounge may be running. Message storage keeps working on the old layout. To upgrade, " +
+	"stop The Lounge in a maintenance window and run `thelounge storage upgrade`.";
+
 export const ADD_FULLTEXT = "ALTER TABLE messages ADD FULLTEXT KEY text_ft (text)";
 
 type Conn = Connection | PoolConnection;
@@ -219,6 +224,22 @@ export async function ensureSchema(
 	);
 
 	return {upgradePending};
+}
+
+// For tools that run beside a live server, whose writes the full-table copy
+// would hold up: a large store is left to `thelounge storage upgrade`.
+export async function ensureSchemaBesideServer(
+	conn: Conn,
+	opts: {fullText: boolean; log: (line: string) => void}
+) {
+	const {upgradePending} = await ensureSchema(conn, {
+		...opts,
+		autoUpgradeMaxRows: AUTO_UPGRADE_MAX_ROWS,
+	});
+
+	if (upgradePending) {
+		opts.log(UPGRADE_PENDING_NOTICE);
+	}
 }
 
 // The stored channel key: lowercased like the sqlite store, and kept within

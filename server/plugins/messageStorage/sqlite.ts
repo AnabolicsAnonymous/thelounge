@@ -850,29 +850,18 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 		}
 
 		const maxResults = 100;
-		let rows: SearchResultRow[];
+		let rows: SearchResultRow[] = [];
 
-		// unicode61 treats punctuation as separators, so a query made only of
-		// punctuation produces no tokens and FTS can never match it. Those queries
-		// are rare enough to be worth a scan rather than silently returning
-		// nothing, which is what the index would do.
-		if (!/[\p{L}\p{N}]/u.test(query.searchTerm)) {
-			rows = this.searchLike(query, maxResults);
-
-			return {
-				...query,
-				results: parseSearchRowsToMessages(query.offset, rows).reverse(),
-				pageSize: rows.length,
-			};
-		}
-
-		try {
-			rows = this.searchFts(query, maxResults);
-		} catch (e) {
-			// A malformed MATCH expression must not break search outright, and a
-			// store that predates the full-text index has no messages_fts to query.
-			log.warn(`sqlite: full-text search failed, falling back to LIKE: ${String(e)}`);
-			rows = this.searchLike(query, maxResults);
+		// unicode61 treats punctuation and emoji as separators, so a query made only of
+		// those has no tokens and nothing in the index can match it. A scan of
+		// every row instead would hold the event loop for every user. The network id
+		// goes into the MATCH expression as a bare word, so it may not carry syntax.
+		if (/[\p{L}\p{N}]/u.test(query.searchTerm) && /^[\w-]*$/.test(query.networkUuid)) {
+			try {
+				rows = this.searchFts(query, maxResults);
+			} catch (e) {
+				log.warn(`sqlite: full-text search failed: ${String(e)}`);
+			}
 		}
 
 		return {
@@ -927,40 +916,6 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 			JOIN messages m ON m.id = f.r
 			ORDER BY m.id DESC`
 		).all(...params) as SearchResultRow[];
-	}
-
-	private searchLike(query: SearchQuery, maxResults: number): SearchResultRow[] {
-		// Using the '@' character to escape '%' and '_' in patterns.
-		const escapedSearchTerm = query.searchTerm.replace(/([%_@])/g, "@$1");
-
-		// `id` is aliased so it does not collide with the per-session display id
-		// that gets assigned to the resulting Msg objects.
-		let select = `SELECT id AS dbId, msg, type, time, network, channel, msgid FROM messages WHERE type IN (${searchableTypes}) AND json_extract(msg, '$.text') LIKE ? ESCAPE '@'`;
-		const params: (string | number)[] = [`%${escapedSearchTerm}%`];
-
-		if (query.networkUuid) {
-			select += " AND network = ? ";
-			params.push(query.networkUuid);
-		}
-
-		if (query.channelName) {
-			select += " AND channel = ? ";
-			params.push(query.channelName.toLowerCase());
-		}
-
-		// Keyset paging on the same (time, id) key the ORDER BY uses. The row-value
-		// form is what lets network_channel_time seek straight to the cursor; the
-		// OR-spelling of the same condition cannot, and OFFSET had to re-scan and
-		// throw away every page already shown.
-		if (query.before) {
-			select += " AND (time, id) < (?, ?) ";
-			params.push(query.before.time, query.before.id);
-		}
-
-		select += " ORDER BY time DESC, id DESC LIMIT ? ";
-		params.push(maxResults);
-
-		return this.database.prepare(select).all(...params) as SearchResultRow[];
 	}
 
 	// Returns `before` messages leading up to `msgid`, the message itself, and
@@ -1025,22 +980,29 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 	}
 
 	// eslint-disable-next-line @typescript-eslint/require-await
-	async addReaction(network: Network, channel: Channel, reaction: Reaction) {
+	async addReaction(
+		network: Network,
+		channel: Channel,
+		reaction: Reaction,
+		requireMessage = false
+	) {
 		if (!this.isEnabled) {
-			return;
+			return false;
 		}
 
 		// Idempotent, including across a case-only /nick (the key is NOCASE), and
 		// refused once the message is at either reaction cap. The nick is stored as
 		// it arrived: the client compares it against its own nick.
 		const chanName = channel.name.toLowerCase();
-		this.stmt(
+		const result = this.stmt(
 			`INSERT INTO reactions (network, channel, target, nick, reaction, time)
 			SELECT ?, ?, ?, ?, ?, ?
 			WHERE (SELECT COUNT(*) FROM reactions
 					WHERE network = ? AND channel = ? AND target = ?) < ?
 				AND (SELECT COUNT(*) FROM reactions
 					WHERE network = ? AND channel = ? AND target = ? AND nick = ?) < ?
+				AND (? = 0 OR EXISTS (SELECT 1 FROM messages
+					WHERE msgid = ? AND network = ? AND channel = ?))
 			ON CONFLICT DO NOTHING`
 		).run(
 			network.uuid,
@@ -1057,8 +1019,14 @@ class SqliteMessageStorage implements SearchableMessageStorage {
 			chanName,
 			reaction.target,
 			reaction.nick,
-			MAX_REACTIONS_PER_NICK_PER_MESSAGE
+			MAX_REACTIONS_PER_NICK_PER_MESSAGE,
+			requireMessage ? 1 : 0,
+			reaction.target,
+			network.uuid,
+			chanName
 		);
+
+		return Number(result.changes) > 0;
 	}
 
 	// eslint-disable-next-line @typescript-eslint/require-await

@@ -2,11 +2,23 @@ FROM node:24-slim AS build
 
 WORKDIR /app
 
+# Install scripts never run, so no dependency can execute code at build time.
 COPY package.json yarn.lock ./
-RUN yarn install --frozen-lockfile --non-interactive
+COPY vendor ./vendor
+RUN yarn install --frozen-lockfile --non-interactive --ignore-scripts
 
 COPY . .
 RUN yarn build
+
+
+# Only what the server needs at run time, without the build tools.
+FROM node:24-slim AS deps
+
+WORKDIR /app
+
+COPY package.json yarn.lock ./
+COPY vendor ./vendor
+RUN yarn install --frozen-lockfile --non-interactive --ignore-scripts --production
 
 
 FROM node:24-slim
@@ -17,7 +29,10 @@ RUN apt-get update \
 	&& rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=build /app ./
+COPY --from=deps /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/public ./public
+COPY package.json index.js .thelounge_home ./
 RUN chmod +x index.js && ln -s /app/index.js /usr/local/bin/thelounge
 
 ENV THELOUNGE_HOME=/var/opt/thelounge

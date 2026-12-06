@@ -1,7 +1,9 @@
 import fs from "fs";
 import path from "path";
 import {expect} from "vitest";
+import sinon from "ts-sinon";
 import util from "../util";
+import log from "../../server/log";
 import Msg from "../../server/models/msg";
 import {MessageType} from "../../shared/types/msg";
 import Config from "../../server/config";
@@ -420,12 +422,10 @@ describe("SQLite Message Storage", function () {
 			await assertResults("foo", ["foo % bar _ baz", "foo bar x baz"]);
 
 			// A query that is nothing but punctuation has no full-text tokens, so
-			// it takes the LIKE path and keeps matching the literal character.
-			await assertResults("%", ["foo % bar _ baz"]);
-			await assertResults("_", ["foo % bar _ baz"]);
-			await assertResults("@", ["bar @ baz"]);
-
-			// Wildcards must never reach SQL as wildcards, on either path.
+			// nothing can match it, and it never turns into a scan of every row.
+			await assertResults("%", []);
+			await assertResults("_", []);
+			await assertResults("@", []);
 			await assertResults("%%", []);
 			await assertResults("@%", []);
 
@@ -443,6 +443,50 @@ describe("SQLite Message Storage", function () {
 			await assertResults("bar _ baz", ["foo % bar _ baz", "bar @ baz"]);
 		} finally {
 			Config.values.maxHistory = originalMaxHistory;
+		}
+	});
+
+	it("should answer an emoji search at once, with the page that shows no results", async function () {
+		// The full-text index splits text on emoji, so it holds nothing to match them
+		const prepare = sinon.spy(store.database, "prepare");
+
+		try {
+			const search = await store.search({
+				searchTerm: "👍🎉",
+				networkUuid: "retrieval-order-test-network",
+				channelName: "",
+				offset: 0,
+			});
+
+			expect(search.results).to.deep.equal([]);
+			expect(search.pageSize).to.equal(0);
+			expect(prepare.called).to.be.false;
+		} finally {
+			prepare.restore();
+		}
+	});
+
+	it("should answer a search with a malformed network id with an empty page", async function () {
+		const warn = sinon.stub(log, "warn");
+		const prepare = sinon.spy(store.database, "prepare");
+
+		try {
+			for (const networkUuid of ['x"(', "a b", "a*", "retrieval-order-test-network)"]) {
+				const search = await store.search({
+					searchTerm: "msg",
+					networkUuid,
+					channelName: "",
+					offset: 0,
+				});
+				expect(search.results).to.deep.equal([]);
+				expect(search.pageSize).to.equal(0);
+			}
+
+			expect(warn.called).to.be.false;
+			expect(prepare.called).to.be.false;
+		} finally {
+			warn.restore();
+			prepare.restore();
 		}
 	});
 
@@ -589,6 +633,20 @@ describe("SQLite reactions", function () {
 		const byTarget = await store.getReactions(net, chan, ["flood", "solo"]);
 		expect(byTarget.get("flood")).to.have.lengthOf(64);
 		expect(byTarget.get("solo")).to.have.lengthOf(8);
+	});
+
+	it("stores a reaction that must point at a stored message only when it does", async function () {
+		await store.index(net, chan, new Msg({time: new Date(), text: "hi", msgid: "real"} as any));
+		const react = (target: string) =>
+			store.addReaction(net, chan, {target, reaction: "+", nick: "bob", time: 1}, true);
+
+		expect(await react("real")).to.be.true;
+		expect(await react("real")).to.be.false;
+		expect(await react("invented")).to.be.false;
+
+		const byTarget = await store.getReactions(net, chan, ["real", "invented"]);
+		expect(byTarget.get("real")).to.have.lengthOf(1);
+		expect(byTarget.has("invented")).to.be.false;
 	});
 
 	it("keeps reactions whose msgid a surviving message still carries", async function () {

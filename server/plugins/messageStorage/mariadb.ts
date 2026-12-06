@@ -23,6 +23,7 @@ import {
 	hasFullText,
 	MSGID_MAX_CHARS,
 	NICK_MAX_CHARS,
+	UPGRADE_PENDING_NOTICE,
 } from "./mariadbSchema";
 
 export {currentSchemaVersion} from "./mariadbSchema";
@@ -153,7 +154,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 	// Separate from isEnabled: a failed setup leaves isEnabled false, but the
 	// pools still hold sockets to release.
 	private closed: boolean;
-	private pendingWrites = new Set<Promise<void>>();
+	private pendingWrites = new Set<Promise<unknown>>();
 	private retryTimer?: NodeJS.Timeout;
 	private graceEnds = 0;
 	private searches = 0;
@@ -252,11 +253,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 			});
 
 			if (upgradePending) {
-				log.warn(
-					"mariadb: the message tables are too large to upgrade to schema version 2 " +
-						"at startup. Message storage keeps working on the old layout. To upgrade, " +
-						"stop The Lounge in a maintenance window and run `thelounge storage upgrade`."
-				);
+				log.warn(UPGRADE_PENDING_NOTICE);
 			}
 
 			// Only a warning: rebuilding the index from boot would block every write
@@ -325,7 +322,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 		this.pools = undefined;
 	}
 
-	private track(write: Promise<void>) {
+	private track<T>(write: Promise<T>) {
 		this.pendingWrites.add(write);
 		write.then(
 			() => this.pendingWrites.delete(write),
@@ -773,29 +770,41 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 
 	// Stored only while the message is under both reaction caps, and only once
 	// per nick and emoji with the nick folded the way Chan.applyReaction folds it.
-	addReaction(network: Network, channel: Channel, reaction: Reaction) {
-		return this.track(this.insertReaction(network, channel, reaction));
+	addReaction(network: Network, channel: Channel, reaction: Reaction, requireMessage = false) {
+		return this.track(this.insertReaction(network, channel, reaction, requireMessage));
 	}
 
-	private async insertReaction(network: Network, channel: Channel, reaction: Reaction) {
+	private async insertReaction(
+		network: Network,
+		channel: Channel,
+		reaction: Reaction,
+		requireMessage: boolean
+	) {
 		const pools = await this.live();
 
 		if (!pools) {
-			return;
+			return false;
 		}
 
 		if (!fitsChars(reaction.nick, NICK_MAX_CHARS)) {
 			log.warn(
 				`mariadb: not storing a reaction in ${channel.name}: nick longer than ${NICK_MAX_CHARS} characters`
 			);
-			return;
+			return false;
 		}
 
 		const msg = [this.userName, network.uuid, channelKey(channel.name), reaction.target];
 		const forMessage =
 			"SELECT %s FROM reactions WHERE user = ? AND network = ? AND channel = ? AND target = ?";
+		const messageStored = requireMessage
+			? "AND EXISTS (SELECT 1 FROM messages WHERE user = ? AND msgid = ? AND network = ? AND channel = ?) "
+			: "";
 
-		await pools.write
+		if (requireMessage) {
+			await this.flushed(pools, network, channel.name);
+		}
+
+		const result = await pools.write
 			.query(
 				"INSERT INTO reactions (user, network, channel, target, nick, reaction, time) " +
 					"SELECT ?, ?, ?, ?, ?, ?, ? FROM DUAL WHERE " +
@@ -808,6 +817,7 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 						"%s",
 						"COUNT(*)"
 					)} AND LOWER(nick) = LOWER(?)) < ? ` +
+					messageStored +
 					"ON DUPLICATE KEY UPDATE time = time",
 				[
 					...msg,
@@ -822,6 +832,9 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 					...msg,
 					reaction.nick,
 					MAX_REACTIONS_PER_NICK_PER_MESSAGE,
+					...(requireMessage
+						? [this.userName, reaction.target, network.uuid, channelKey(channel.name)]
+						: []),
 				]
 			)
 			.catch((e) => {
@@ -835,6 +848,8 @@ class MariaDbMessageStorage implements SearchableMessageStorage {
 						"the old table layout; run `thelounge storage upgrade`"
 				);
 			});
+
+		return Number(result?.affectedRows ?? 0) > 0;
 	}
 
 	removeReaction(

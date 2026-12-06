@@ -5,14 +5,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {DatabaseSync} from "node:sqlite";
-import mariadb from "mariadb";
+import mariadb, {type Connection, type Pool, type PoolConfig} from "mariadb";
 
 import {migrations} from "./sqlite";
 import {
 	ADD_FULLTEXT,
 	channelKey,
 	checkConnection,
-	ensureSchema,
+	ensureSchemaBesideServer,
 	fitsChars,
 	hasFullText,
 	MSGID_MAX_CHARS,
@@ -23,7 +23,7 @@ import {
 export type MigrationJob = {user: string; sqlite: string};
 
 export type MigrationOptions = {
-	connection: mariadb.PoolConfig;
+	connection: PoolConfig;
 	batch: number;
 	force: boolean;
 	say: (line: string) => void;
@@ -58,7 +58,7 @@ function human(n: number) {
 // against a different one.
 type Cursor = {id: number; time?: number; network?: string};
 
-async function readCursor(conn: mariadb.Connection, user: string): Promise<Cursor | null> {
+async function readCursor(conn: Connection, user: string): Promise<Cursor | null> {
 	const rows = (await conn.query("SELECT value FROM options WHERE name = ?", [
 		cursorKey(user),
 	])) as {value: string}[];
@@ -84,7 +84,7 @@ async function readCursor(conn: mariadb.Connection, user: string): Promise<Curso
 	return cursor;
 }
 
-async function writeCursor(conn: mariadb.Connection, user: string, row: SourceRow) {
+async function writeCursor(conn: Connection, user: string, row: SourceRow) {
 	await conn.query(
 		"INSERT INTO options (name, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
 		[cursorKey(user), `${row.id} ${row.time} ${row.network}`]
@@ -209,7 +209,7 @@ function textOf(msg: string): {ok: boolean; text: string | null} {
 }
 
 async function migrateUser(
-	pool: mariadb.Pool,
+	pool: Pool,
 	job: MigrationJob,
 	opts: MigrationOptions
 ): Promise<{skipped: boolean; stopped: boolean}> {
@@ -457,7 +457,7 @@ function openSource(file: string, say: (line: string) => void) {
 // Reactions only exist in sqlite files written by this fork. The key makes a
 // re-run a no-op.
 async function copyReactions(
-	conn: mariadb.Connection,
+	conn: Connection,
 	db: DatabaseSync,
 	user: string,
 	say: (line: string) => void
@@ -490,7 +490,7 @@ async function copyReactions(
 // Per channel, MariaDB must hold at least what the source holds up to the
 // cursor. It may hold more: other imports and live traffic share the table.
 async function verify(
-	conn: mariadb.Connection,
+	conn: Connection,
 	db: DatabaseSync,
 	user: string,
 	lastId: number,
@@ -542,7 +542,7 @@ async function verify(
 // A table this command created has no FULLTEXT index; building it once at the
 // end is far cheaper than row by row. The build blocks writes to the table, so
 // it is left to the operator if anyone else's history is in there.
-async function buildFullText(pool: mariadb.Pool, jobs: MigrationJob[], say: (l: string) => void) {
+async function buildFullText(pool: Pool, jobs: MigrationJob[], say: (l: string) => void) {
 	const conn = await pool.getConnection();
 
 	try {
@@ -593,7 +593,7 @@ export async function migrateSqliteToMariaDb(
 		const conn = await pool.getConnection();
 
 		try {
-			await ensureSchema(conn, {fullText: false, log: opts.say});
+			await ensureSchemaBesideServer(conn, {fullText: false, log: opts.say});
 		} finally {
 			await conn.release();
 		}
