@@ -214,11 +214,22 @@ function watchPackages(packageJson: string) {
 	);
 }
 
-async function outdated(cacheTimeout = TIME_TO_LIVE) {
+let outdatedRun: ReturnType<typeof checkOutdated> | undefined;
+
+// Each check spawns yarn, so callers arriving while one runs share it
+function outdated(cacheTimeout = TIME_TO_LIVE) {
 	if (cache.outdated !== undefined) {
-		return cache.outdated;
+		return Promise.resolve(cache.outdated);
 	}
 
+	outdatedRun ??= checkOutdated(cacheTimeout).finally(() => {
+		outdatedRun = undefined;
+	});
+
+	return outdatedRun;
+}
+
+async function checkOutdated(cacheTimeout: number) {
 	// Get paths to the location of packages directory
 	const packagesPath = Config.getPackagesPath();
 	const packagesConfig = path.join(packagesPath, "package.json");
@@ -255,7 +266,7 @@ async function outdated(cacheTimeout = TIME_TO_LIVE) {
 	// TODO: was (...argsList), verify this works
 	await Utils.executeYarnCommand(command, ...params)
 		.then(() => updateOutdated(false))
-		.catch((code) => updateOutdated(code !== 0));
+		.catch((code) => updateOutdated(typeof code === "number" && code !== 0));
 
 	if (cacheTimeout > 0) {
 		setTimeout(() => {

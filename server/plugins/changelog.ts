@@ -25,13 +25,24 @@ const versions: SharedChangelogData = {
 	packages: undefined,
 };
 
-async function fetch() {
-	const time = Date.now();
+let fetching: Promise<SharedChangelogData> | undefined;
 
+// Callers arriving while a request runs share it
+function fetch() {
 	// Serving information from cache
-	if (versions.expiresAt > time) {
-		return versions;
+	if (versions.expiresAt > Date.now()) {
+		return Promise.resolve(versions);
 	}
+
+	fetching ??= fetchVersions().finally(() => {
+		fetching = undefined;
+	});
+
+	return fetching;
+}
+
+async function fetchVersions() {
+	const time = Date.now();
 
 	try {
 		const response = await got("https://api.github.com/repos/thelounge/thelounge/releases", {

@@ -55,6 +55,40 @@ describe("packages", function () {
 		});
 	});
 
+	describe(".outdated", function () {
+		it("should run one check for callers that arrive while it runs", async function () {
+			const Utils = (await import("../../../server/command-line/utils")).default;
+			let finish!: () => void;
+			const run = vi
+				.spyOn(Utils, "executeYarnCommand")
+				.mockImplementation(() => new Promise((resolve) => (finish = () => resolve(true))));
+
+			const checks = [packages.outdated(0), packages.outdated(0), packages.outdated(0)];
+			finish();
+
+			expect(await Promise.all(checks)).to.deep.equal([false, false, false]);
+			expect(run).toHaveBeenCalledTimes(1);
+		});
+
+		it("should not end the process when yarn cannot be started", async function () {
+			const Utils = (await import("../../../server/command-line/utils")).default;
+			const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+				throw new Error("process.exit called");
+			}) as any);
+			const errorStub = sinon.stub((await import("../../../server/log")).default, "error");
+			const execPath = process.execPath;
+
+			try {
+				process.execPath = path.join(process.cwd(), "no-such-node-binary");
+				await expect(Utils.executeYarnCommand("outdated")).rejects.toThrow();
+				expect(exit).not.toHaveBeenCalled();
+			} finally {
+				process.execPath = execPath;
+				errorStub.restore();
+			}
+		});
+	});
+
 	describe(".loadPackages", function () {
 		it("should display report about loading packages", async function () {
 			// Need to stub the fresh log instance from the re-imported module
