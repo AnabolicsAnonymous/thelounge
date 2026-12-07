@@ -17,6 +17,34 @@ const importEsm = new Function("specifier", "return import(specifier)") as <T>(
 ) => Promise<T>;
 /* eslint-enable @typescript-eslint/no-implied-eval, no-use-before-define */
 
+// The browser hands us the endpoint, so only the browsers' own push services are accepted
+const PUSH_HOSTS = [
+	/^fcm\.googleapis\.com$/, // Chrome, Edge, Opera
+	/^updates\.push\.services\.mozilla\.com$/, // Firefox
+	/^web\.push\.apple\.com$/, // Safari
+	/\.notify\.windows\.com$/, // Windows
+];
+
+export function isPushEndpoint(endpoint: unknown): endpoint is string {
+	if (typeof endpoint !== "string") {
+		return false;
+	}
+
+	try {
+		const url = new URL(endpoint);
+
+		return (
+			url.protocol === "https:" &&
+			url.port === "" &&
+			!url.username &&
+			!url.password &&
+			PUSH_HOSTS.some((host) => host.test(url.hostname))
+		);
+	} catch {
+		return false;
+	}
+}
+
 class WebPush {
 	vapidKeys?: {
 		publicKey: string;
@@ -105,6 +133,11 @@ class WebPush {
 	}
 
 	async pushSingle(client: Client, subscription: PushSubscription, payload: any) {
+		// Endpoints saved before the check existed are covered here
+		if (!isPushEndpoint(subscription.endpoint)) {
+			return;
+		}
+
 		try {
 			const webPush = await this.loadWebPush();
 			await webPush.sendNotification(subscription, JSON.stringify(payload), {

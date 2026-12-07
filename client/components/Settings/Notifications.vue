@@ -31,6 +31,10 @@
 				<div v-if="store.state.pushNotificationState === 'unsupported'" class="error">
 					<strong>Warning:</strong> Push notifications are not supported by your browser.
 				</div>
+				<div v-if="store.state.pushNotificationState === 'refused'" class="error">
+					<strong>Warning:</strong> This server does not send push notifications to your
+					browser's push service.
+				</div>
 			</div>
 		</SettingCard>
 

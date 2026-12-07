@@ -53,6 +53,11 @@ program
 	});
 
 function change(name, password) {
+	if (Helper.password.isTooLong(password)) {
+		log.error("Password can be at most 72 bytes long.");
+		return;
+	}
+
 	const pathReal = Config.getUserConfigPath(name);
 	const pathTemp = pathReal + ".tmp";
 	const user = JSON.parse(fs.readFileSync(pathReal, "utf-8"));

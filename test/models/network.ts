@@ -200,6 +200,37 @@ describe("Network", function () {
 			Config.values.lockNetwork = false;
 		});
 
+		it("should not let a locked network connect through a proxy", function () {
+			Config.values.lockNetwork = true;
+			Config.values.public = false;
+
+			try {
+				const network = new Network({
+					host: "irc.example.com",
+					proxyEnabled: true,
+					proxyHost: "127.0.0.1",
+					proxyPort: 6379,
+					proxyUsername: "u",
+					proxyPassword: "p",
+				});
+
+				expect(network.validate({} as any)).to.be.true;
+				expect(network.proxyEnabled).to.be.false;
+				expect(network.proxyHost).to.equal("");
+				expect(network.exportForEdit()).to.not.have.any.keys("proxyEnabled", "proxyHost");
+
+				(network as any).createIrcFramework({
+					idMsg: 1,
+					emit() {},
+					config: {browser: {}},
+				});
+				expect(network.irc!.options!.socks).to.be.undefined;
+			} finally {
+				Config.values.lockNetwork = false;
+				Config.values.public = true;
+			}
+		});
+
 		it("should allow a locked-network host that differs from the default only by case", function () {
 			// Regression test for #4733. Hostnames are case-insensitive; defaults.host
 			// is normalized to lowercase at config load (server/config.ts) and

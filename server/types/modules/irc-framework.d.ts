@@ -157,7 +157,13 @@ declare module "irc-framework" {
 		/** Request */ requestCap(capability: string[]): void;
 
 		/** Caps requested on top of irc-framework's own, copied here on each connect. */
-		command_handler: {request_extra_caps: string[]};
+		command_handler: {
+			request_extra_caps: string[];
+			addHandler(command: string, handler: (command: any, handler: any) => void): void;
+			resetCache(): void;
+		};
+
+		caseLower(name: string): string;
 
 		use(a: any): any;
 
@@ -508,5 +514,18 @@ declare module "irc-framework" {
 			hostname?: string;
 			ip?: string;
 		};
+	}
+}
+
+declare module "irc-framework/src/transports/net" {
+	import {EventEmitter} from "events";
+
+	export default class NetTransport extends EventEmitter {
+		constructor(options: any);
+		socket: any;
+		incoming_buffer: Buffer;
+		onSocketData(data: Buffer): void;
+		debugOut(out: string): void;
+		close(force?: boolean): void;
 	}
 }

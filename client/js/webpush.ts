@@ -3,6 +3,14 @@ import {store} from "./store";
 
 export default {togglePushSubscription};
 
+// The server only sends to the major browsers' push services
+socket.on("push:refused", function () {
+	void navigator.serviceWorker.ready
+		.then((registration) => registration.pushManager.getSubscription())
+		.then((subscription) => subscription?.unsubscribe());
+	store.commit("pushNotificationState", "refused");
+});
+
 socket.once("push:issubscribed", function (hasSubscriptionOnServer) {
 	if (!isAllowedServiceWorkersHost()) {
 		store.commit("pushNotificationState", "nohttps");

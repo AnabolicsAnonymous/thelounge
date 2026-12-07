@@ -17,7 +17,12 @@ import PublicClient from "./plugins/packages/publicClient";
 import SqliteMessageStorage from "./plugins/messageStorage/sqlite";
 import MariaDbMessageStorage from "./plugins/messageStorage/mariadb";
 import TextFileMessageStorage from "./plugins/messageStorage/text";
-import Network, {IgnoreListItem, NetworkConfig, NetworkWithIrcFramework} from "./models/network";
+import Network, {
+	IgnoreListItem,
+	MAX_CHANNELS,
+	NetworkConfig,
+	NetworkWithIrcFramework,
+} from "./models/network";
 import ClientManager from "./clientManager";
 import {
 	MessageAnchor,
@@ -36,6 +41,8 @@ import {SharedNetwork} from "../shared/types/network";
 import {ServerToClientEvents} from "../shared/types/socket-events";
 import {requestOlderHistory} from "./plugins/irc-events/chathistory";
 import {markRead} from "./plugins/irc-events/readmarker";
+import {isPushEndpoint} from "./plugins/webpush";
+import {IrcBudget, newIrcBudget} from "./plugins/ircLimits";
 
 const events = [
 	"away",
@@ -72,6 +79,10 @@ const events = [
 	"rename",
 	"metadata",
 ];
+
+// Each network and session costs memory and a share of every save
+const MAX_NETWORKS = 100;
+const MAX_SESSIONS = 50;
 
 type MoreResponse = {
 	chan: number;
@@ -137,6 +148,8 @@ class Client {
 	highlightRegex!: RegExp | null;
 	highlightExceptionRegex!: RegExp | null;
 	messageProvider?: SearchableMessageStorage;
+	// what all of this user's networks may make the IRC library hold
+	ircBudget: IrcBudget = newIrcBudget();
 
 	fileHash!: string;
 
@@ -320,10 +333,14 @@ class Client {
 
 		let channels: Chan[] = [];
 
+		// The lobby takes one of the network's windows
+		let skipped = 0;
+
 		if (Array.isArray(args.channels)) {
 			let badChanConf = false;
+			skipped = Math.max(0, args.channels.length - (MAX_CHANNELS - 1));
 
-			args.channels.forEach((chan: ChanConfig) => {
+			args.channels.slice(0, MAX_CHANNELS - 1).forEach((chan: ChanConfig) => {
 				if (
 					!_.isPlainObject(chan) ||
 					typeof chan.name !== "string" ||
@@ -359,25 +376,25 @@ class Client {
 						"' has an invalid channel which has been ignored"
 				);
 			}
+
 			// `join` is kept for backwards compatibility when updating from versions <2.0
 			// also used by the "connect" window
 		} else if (typeof args.join === "string" && args.join) {
-			channels = args.join
-				.replace(/,/g, " ")
-				.split(/\s+/g)
-				.map((chan: string) => {
-					if (!chan.match(/^[#&!+]/)) {
-						chan = `#${chan}`;
-					}
+			const names = args.join.replace(/,/g, " ").split(/\s+/g);
+			skipped = Math.max(0, names.length - (MAX_CHANNELS - 1));
+			channels = names.slice(0, MAX_CHANNELS - 1).map((chan: string) => {
+				if (!chan.match(/^[#&!+]/)) {
+					chan = `#${chan}`;
+				}
 
-					return client.createChannel({
-						name: chan,
-					});
+				return client.createChannel({
+					name: chan,
 				});
+			});
 		}
 
 		// TODO; better typing for args
-		return new Network({
+		const network = new Network({
 			uuid: args.uuid,
 			name: String(
 				args.name || (Config.values.lockNetwork ? Config.values.defaults.name : "") || ""
@@ -405,10 +422,40 @@ class Client {
 			proxyUsername: String(args.proxyUsername || ""),
 			proxyPassword: String(args.proxyPassword || ""),
 		});
+
+		if (skipped > 0) {
+			network.getLobby().pushMessage(
+				client,
+				new Msg({
+					type: MessageType.ERROR,
+					text: `A network can have at most ${MAX_CHANNELS} windows, so ${skipped} channels were not added.`,
+				}),
+				true
+			);
+		}
+
+		return network;
 	}
 
 	connectToNetwork(args: Record<string, any>, isStartup = false) {
 		const client = this;
+
+		if (!isStartup && client.networks.length >= MAX_NETWORKS) {
+			// The window the user is looking at is where they will see why
+			const target = client.find(client.lastActiveChannel);
+
+			if (target) {
+				target.chan.pushMessage(
+					client,
+					new Msg({
+						type: MessageType.ERROR,
+						text: `You can have at most ${MAX_NETWORKS} networks, so this one was not added.`,
+					})
+				);
+			}
+
+			return;
+		}
 
 		// Get channel id for lobby before creating other channels for nicer ids
 		const lobbyChannelId = client.idChan++;
@@ -498,6 +545,23 @@ class Client {
 			ip: ip,
 			agent: friendlyAgent,
 		});
+
+		// Every password sign-in adds a session, so the least recently used go first
+		const attached = new Set(_.map(client.attachedClients, "token"));
+		const stale = Object.keys(client.config.sessions)
+			.filter((key) => key !== token && !attached.has(key))
+			.sort(
+				(a, b) =>
+					(client.config.sessions[a].lastUse || 0) -
+					(client.config.sessions[b].lastUse || 0)
+			);
+
+		for (const key of stale.slice(
+			0,
+			Math.max(0, _.size(client.config.sessions) - MAX_SESSIONS)
+		)) {
+			delete client.config.sessions[key];
+		}
 
 		client.save();
 	}
@@ -1095,13 +1159,21 @@ class Client {
 	registerPushSubscription(session: any, subscription: PushSubscriptionJSON, noSave = false) {
 		if (
 			!_.isPlainObject(subscription) ||
-			typeof subscription.endpoint !== "string" ||
-			!/^https?:\/\//.test(subscription.endpoint) ||
+			!isPushEndpoint(subscription.endpoint) ||
 			!_.isPlainObject(subscription.keys) ||
 			!subscription.keys || // TS compiler doesn't understand isPlainObject
 			typeof subscription.keys.p256dh !== "string" ||
 			typeof subscription.keys.auth !== "string"
 		) {
+			// noSave is set while loading the user, so this is said once per saved subscription
+			if (noSave) {
+				log.warn(
+					`Dropped a saved push subscription of ${String(
+						this.name
+					)}: it is not for a browser push service this server sends to`
+				);
+			}
+
 			session.pushSubscription = null;
 			return;
 		}

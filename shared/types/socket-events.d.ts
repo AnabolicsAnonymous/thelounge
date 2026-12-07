@@ -29,6 +29,10 @@ interface ServerToClientEvents {
 	"auth:start": (serverHash: number) => void;
 	"auth:failed": (data?: {throttled?: boolean}) => void;
 	"auth:success": NoPayloadEventHandler;
+	// Signed in, but the account has too many tabs and devices connected
+	"auth:refused": NoPayloadEventHandler;
+	// The browser's push service is not one the server sends to
+	"push:refused": NoPayloadEventHandler;
 
 	"upload:auth": (token: string) => void;
 

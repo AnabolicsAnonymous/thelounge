@@ -146,7 +146,8 @@ class Chan {
 	getSortedUsers(irc?: Network["irc"]) {
 		const users = Array.from(this.users.values());
 
-		if (!irc || !irc.network || !irc.network.options || !irc.network.options.PREFIX) {
+		// a PREFIX token sent without a value leaves `true` here
+		if (!Array.isArray(irc?.network?.options?.PREFIX)) {
 			return users;
 		}
 

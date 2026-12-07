@@ -129,6 +129,7 @@ export default defineComponent({
 			password_mismatch: "Both new password fields must match",
 			password_incorrect: "The current password field does not match your account password",
 			update_failed: "Failed to update your password",
+			password_too_long: "The new password can be at most 72 bytes long",
 		};
 
 		const passwordChangeStatus = ref<{

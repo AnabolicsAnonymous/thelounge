@@ -1,4 +1,5 @@
 import Msg from "../../models/msg";
+import Config from "../../config";
 import {PluginInputHandler} from "./index";
 import {MessageType} from "../../../shared/types/msg";
 
@@ -40,7 +41,13 @@ const input: PluginInputHandler = function (network, chan, cmd, args) {
 	}
 
 	const host = args[0];
-	this.connectToNetwork({host, port, tls});
+	// certificates are checked unless the configured default says otherwise
+	this.connectToNetwork({
+		host,
+		port,
+		tls,
+		rejectUnauthorized: Config.values.defaults.rejectUnauthorized,
+	});
 
 	return true;
 };
