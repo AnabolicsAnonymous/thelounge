@@ -37,6 +37,14 @@ describe("Client passwords", function () {
 		});
 	});
 
+	it("should call a new password past 72 bytes too long", function () {
+		expect(Helper.password.isTooLong("a".repeat(72))).to.be.false;
+		expect(Helper.password.isTooLong("a".repeat(73))).to.be.true;
+		// Counted in bytes, and "€" takes three
+		expect(Helper.password.isTooLong("€".repeat(24))).to.be.false;
+		expect(Helper.password.isTooLong("€".repeat(25))).to.be.true;
+	});
+
 	it("shout passwords should be marked as old", function () {
 		expect(
 			Helper.password.requiresUpdate(

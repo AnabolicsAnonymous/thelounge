@@ -70,6 +70,17 @@ const input: PluginInputHandler = function (network, chan, cmd, args, extras) {
 				}
 			}
 
+			if (!network.canAddChannel()) {
+				chan.pushMessage(
+					this,
+					new Msg({
+						type: MessageType.ERROR,
+						text: "You have too many windows open on this network.",
+					})
+				);
+				return;
+			}
+
 			const newChan = this.createChannel({
 				type: ChanType.QUERY,
 				name: targetName,

@@ -11,8 +11,30 @@ declare global {
 	}
 }
 
+// Reconnecting at once would only be refused again. One later try covers a tab
+// refused while its own dropped connection still held a place.
+const REFUSED_RETRY_MS = 90 * 1000;
+let refusedRetried = false;
+
 socket.on("auth:success", function () {
+	refusedRetried = false;
 	store.commit("currentUserVisibleError", "Loading messages…");
+	updateLoadingMessage();
+});
+
+socket.on("auth:refused", function () {
+	socket.disconnect();
+
+	let message =
+		"Too many tabs or devices are connected to this account. Close one, then reload this page.";
+
+	if (!refusedRetried) {
+		refusedRetried = true;
+		message += " Trying again in a minute and a half.";
+		window.setTimeout(() => socket.connect(), REFUSED_RETRY_MS);
+	}
+
+	store.commit("currentUserVisibleError", message);
 	updateLoadingMessage();
 });
 

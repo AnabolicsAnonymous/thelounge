@@ -2,7 +2,10 @@ import {expect} from "chai";
 
 import msgInput from "../../../server/plugins/inputs/msg";
 import Chan from "../../../server/models/chan";
+import Msg from "../../../server/models/msg";
+import Network from "../../../server/models/network";
 import {ChanType} from "../../../shared/types/chan";
+import {MessageType} from "../../../shared/types/msg";
 
 type Sent = {type: "say" | "multiline"; target: string; text: string};
 
@@ -87,6 +90,33 @@ describe("msg input", function () {
 
 		expect(sent.map((s) => s.text)).to.deep.equal(["one", "two"]);
 		expect(echoed.map((e) => e.message)).to.deep.equal(["one", "two"]);
+	});
+
+	it("does not open a query window past the per-network window limit", function () {
+		const network = new Network({host: "irc.example.com"});
+		const lobby = network.getLobby();
+		const pushed: Msg[] = [];
+		const joined: string[] = [];
+		const client = {
+			createChannel: (attr: any) => new Chan(attr),
+			emit: (event: string) => joined.push(event),
+			save() {},
+		};
+		(network as any).irc = {network: {options: {CHANTYPES: ["#"], PREFIX: []}}};
+
+		lobby.pushMessage = (_client: any, msg: Msg) => {
+			pushed.push(msg);
+		};
+
+		for (let i = 0; i < 999; i++) {
+			network.channels.push(new Chan({name: `#c${i}`}));
+		}
+
+		msgInput.input.call(client as any, network as any, lobby, "query", ["someone"]);
+
+		expect(network.getChannel("someone")).to.be.undefined;
+		expect(joined).to.be.empty;
+		expect(pushed[0].type).to.equal(MessageType.ERROR);
 	});
 
 	it("keeps sending single line messages unbatched", function () {

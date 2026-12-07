@@ -5,6 +5,10 @@ import {MessageType} from "../../../shared/types/msg";
 
 const commands = ["ignore", "unignore"];
 
+// Every incoming line is matched against every entry
+const MAX_IGNORES = 100;
+const MAX_FIELD_LENGTH = 255;
+
 const input: PluginInputHandler = function (network, chan, cmd, args) {
 	const client = this;
 
@@ -32,6 +36,32 @@ const input: PluginInputHandler = function (network, chan, cmd, args) {
 					new Msg({
 						type: MessageType.ERROR,
 						text: "You can't ignore yourself",
+					})
+				);
+				return;
+			}
+
+			if (
+				[hostmask.nick, hostmask.ident, hostmask.hostname].some(
+					(field) => field.length > MAX_FIELD_LENGTH
+				)
+			) {
+				chan.pushMessage(
+					client,
+					new Msg({
+						type: MessageType.ERROR,
+						text: `Each part of the hostmask can be at most ${MAX_FIELD_LENGTH} characters long`,
+					})
+				);
+				return;
+			}
+
+			if (network.ignoreList.length >= MAX_IGNORES) {
+				chan.pushMessage(
+					client,
+					new Msg({
+						type: MessageType.ERROR,
+						text: `The ignore list can hold at most ${MAX_IGNORES} entries`,
 					})
 				);
 				return;

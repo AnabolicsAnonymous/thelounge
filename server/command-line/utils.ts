@@ -181,9 +181,10 @@ class Utils {
 					});
 			});
 
+			// The server runs this too, so a failed spawn must not end the process
 			add.on("error", (e) => {
 				log.error(`${e.message}:`, e.stack || "");
-				process.exit(1);
+				reject(e);
 			});
 
 			add.on("close", (code) => {

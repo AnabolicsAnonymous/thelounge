@@ -73,6 +73,11 @@ program
 	});
 
 function add(manager, name, password, enableLog) {
+	if (Helper.password.isTooLong(password)) {
+		log.error("Password can be at most 72 bytes long.");
+		return;
+	}
+
 	const hash = Helper.password.hash(password);
 	manager.addUser(name, hash, enableLog);
 

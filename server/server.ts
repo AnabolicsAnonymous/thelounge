@@ -392,37 +392,35 @@ function getClientLanguage(socket: Socket): string | undefined {
 	return undefined;
 }
 
+// Each proxy appends to these headers, so only entries added by our own proxies
+// can be trusted; anything to their left is whatever the client sent. A number
+// in reverseProxy counts the proxies in front of us.
+function getForwarded(socket: Socket, header: string) {
+	if (!Config.values.reverseProxy) {
+		return undefined;
+	}
+
+	const values = String(socket.handshake.headers[header] ?? "")
+		.split(/\s*,\s*/)
+		.filter(Boolean);
+	const hops = typeof Config.values.reverseProxy === "number" ? Config.values.reverseProxy : 1;
+
+	return values[values.length - hops];
+}
+
 function getClientIp(socket: Socket): string {
 	let ip = socket.handshake.address || "127.0.0.1";
+	const candidate = getForwarded(socket, "x-forwarded-for");
 
-	if (Config.values.reverseProxy) {
-		const forwarded = String(socket.handshake.headers["x-forwarded-for"] ?? "")
-			.split(/\s*,\s*/)
-			.filter(Boolean);
-
-		// Each proxy appends the address it received the request from, so only
-		// entries added by our own proxies can be trusted; anything to their left
-		// is whatever the client sent. A number counts the proxies in front of us.
-		const hops =
-			typeof Config.values.reverseProxy === "number" ? Config.values.reverseProxy : 1;
-		const candidate = forwarded[forwarded.length - hops];
-
-		if (candidate && net.isIP(candidate)) {
-			ip = candidate;
-		}
+	if (candidate && net.isIP(candidate)) {
+		ip = candidate;
 	}
 
 	return ip.replace(/^::ffff:/, "");
 }
 
 function getClientSecure(socket: Socket) {
-	let secure = socket.handshake.secure;
-
-	if (Config.values.reverseProxy && socket.handshake.headers["x-forwarded-proto"] === "https") {
-		secure = true;
-	}
-
-	return secure;
+	return socket.handshake.secure || getForwarded(socket, "x-forwarded-proto") === "https";
 }
 
 function allRequests(_req: Request, res: Response, next: NextFunction) {
@@ -505,6 +503,15 @@ const MORE_SLOT_TIMEOUT_MS = 60 * 1000;
 const EVENT_BURST = 500;
 const EVENTS_PER_SECOND = 50;
 const FLOOD_REFUSALS_PER_SECOND = 500;
+// Settings are kept in memory, saved with the user and sent to every tab
+const MAX_SETTINGS = 100;
+const MAX_SETTING_LENGTH = 64 * 1024;
+const MAX_SOCKETS_PER_USER = 20;
+
+// The session list names each session by this, never by its stored key
+function sessionId(key: string) {
+	return key.slice(0, 16);
+}
 
 // Lets an event through while the bucket can pay its cost; refills up to burst.
 function tokenBucket(burst: number, perSecond: number) {
@@ -690,12 +697,11 @@ function initializeClient(
 		}
 
 		const nick = irc.user.nick;
+		const applied = chan.applyReaction(data.msgid, nick, data.reaction, Boolean(data.remove));
 
 		// Over a cap, everyone else would drop it, so it is not sent. The browser
 		// already shows it, hence the removal.
-		if (
-			chan.applyReaction(data.msgid, nick, data.reaction, Boolean(data.remove)) === "refused"
-		) {
+		if (applied === "refused") {
 			client.emit("reaction", {
 				network: network.uuid,
 				chan: chan.id,
@@ -726,12 +732,18 @@ function initializeClient(
 		if (provider) {
 			const stored = data.remove
 				? provider.removeReaction(network, chan, data.msgid, nick, data.reaction)
-				: provider.addReaction(network, chan, {
-						target: data.msgid,
-						reaction: data.reaction,
-						nick,
-						time: Date.now(),
-				  });
+				: provider.addReaction(
+						network,
+						chan,
+						{
+							target: data.msgid,
+							reaction: data.reaction,
+							nick,
+							time: Date.now(),
+						},
+						// a message no longer in memory has to be stored to take one
+						applied === "unloaded"
+				  );
 
 			stored.catch((e: any) => log.error(`Failed to store reaction: ${String(e)}`));
 		}
@@ -854,6 +866,14 @@ function initializeClient(
 				if (typeof p1 !== "string" || p1 === "" || p1 !== p2) {
 					socket.emit("change-password", {
 						error: "",
+						success: false,
+					});
+					return;
+				}
+
+				if (Helper.password.isTooLong(p1)) {
+					socket.emit("change-password", {
+						error: "password_too_long",
 						success: false,
 					});
 					return;
@@ -1036,6 +1056,8 @@ function initializeClient(
 					title: "The Lounge",
 					body: "🚀 Push notifications have been enabled",
 				});
+			} else {
+				socket.emit("push:refused");
 			}
 		});
 
@@ -1056,7 +1078,8 @@ function initializeClient(
 				lastUse: session.lastUse,
 				ip: session.ip,
 				agent: session.agent,
-				token: sessionToken, // TODO: Ideally don't expose actual tokens to the client
+				// enough to name the session for sign-out, not the stored key itself
+				token: sessionId(sessionToken),
 			};
 		});
 
@@ -1074,7 +1097,13 @@ function initializeClient(
 			if (
 				typeof newSetting.value === "object" ||
 				typeof newSetting.name !== "string" ||
-				newSetting.name[0] === "_"
+				!/^[a-zA-Z0-9]\w{0,63}$/.test(newSetting.name) ||
+				String(newSetting.value).length > MAX_SETTING_LENGTH ||
+				(!Object.prototype.hasOwnProperty.call(
+					client.config.clientSettings,
+					newSetting.name
+				) &&
+					_.size(client.config.clientSettings) >= MAX_SETTINGS)
 			) {
 				return;
 			}
@@ -1277,13 +1306,19 @@ function initializeClient(
 		});
 	}
 
-	socket.on("sign-out", (tokenToSignOut) => {
-		// If no token provided, sign same client out
-		if (!tokenToSignOut || typeof tokenToSignOut !== "string") {
-			tokenToSignOut = token;
-		}
+	socket.on("sign-out", (sessionToSignOut) => {
+		// If no session provided, sign same client out
+		const tokenToSignOut =
+			!sessionToSignOut || typeof sessionToSignOut !== "string"
+				? token
+				: Object.keys(client.config.sessions).find(
+						(key) => sessionId(key) === sessionToSignOut
+				  );
 
-		if (!Object.prototype.hasOwnProperty.call(client.config.sessions, tokenToSignOut)) {
+		if (
+			!tokenToSignOut ||
+			!Object.prototype.hasOwnProperty.call(client.config.sessions, tokenToSignOut)
+		) {
 			return;
 		}
 
@@ -1448,12 +1483,21 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 			throw new Error("finalInit called with undefined client, this is a bug");
 		}
 
+		// again, as others may have signed in during the address lookup
+		if (refuseExtraSocket(socket, client)) {
+			return;
+		}
+
 		initializeClient(socket, client, token, lastMessage, openChannel);
 	};
 
 	const initClient = () => {
 		if (!client) {
 			throw new Error("initClient called with undefined client");
+		}
+
+		if (refuseExtraSocket(socket, client)) {
+			return;
 		}
 
 		// Configuration does not change during runtime of TL,
@@ -1488,7 +1532,12 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 		});
 	};
 
+	if (pendingAuth.has(socket)) {
+		return;
+	}
+
 	if (Config.values.public) {
+		pendingAuth.add(socket);
 		client = new Client(manager!);
 		client.connect();
 		manager!.clients.push(client);
@@ -1506,7 +1555,7 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 		return;
 	}
 
-	if (typeof data.user !== "string" || pendingAuth.has(socket)) {
+	if (typeof data.user !== "string") {
 		return;
 	}
 
@@ -1553,14 +1602,16 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 		if (Object.prototype.hasOwnProperty.call(client.config.sessions, providedToken)) {
 			token = providedToken;
 
+			// with webirc the sign-in waits on a DNS lookup before it completes
+			pendingAuth.add(socket);
 			authCallback(true);
 			return;
 		}
 	}
 
 	if (!("user" in data && "password" in data) || typeof data.password !== "string") {
-		log.warn("performAuthentication: callback data has no user or no password");
-		authCallback(false);
+		logNoPassword(getClientIp(socket));
+		socket.emit("auth:failed");
 		return;
 	}
 
@@ -1586,6 +1637,39 @@ function performAuthentication(this: Socket, data: AuthPerformData) {
 			authCallback(success);
 		});
 	});
+}
+
+// Token sign-ins are not throttled, and every socket has its own allowances.
+// A socket whose connection died silently counts until socket.io's ping gives up.
+function refuseExtraSocket(socket: Socket, client: Client) {
+	const sockets = manager!.sockets.of("/").sockets;
+	const connected = Object.keys(client.attachedClients).filter(
+		(id) => sockets.get(id)?.connected
+	).length;
+
+	if (connected < MAX_SOCKETS_PER_USER) {
+		return false;
+	}
+
+	socket.emit("auth:refused");
+	socket.disconnect(true);
+	return true;
+}
+
+// Attempts without a password are not throttled, so their log lines are capped instead
+const noPasswordLog = {minute: 0, count: 0};
+
+function logNoPassword(ip: string) {
+	const minute = Math.floor(Date.now() / 60000);
+
+	if (minute !== noPasswordLog.minute) {
+		noPasswordLog.minute = minute;
+		noPasswordLog.count = 0;
+	}
+
+	if (++noPasswordLog.count <= 10) {
+		log.warn(`Authentication without a password attempted from ${colors.bold(ip)}`);
+	}
 }
 
 // [address bucket, address + user bucket]

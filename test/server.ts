@@ -661,6 +661,213 @@ describe("Server", function () {
 					socket.emit("auth:perform", {user: "probe", password: "wrong"});
 				});
 			}));
+
+		const signIn = () =>
+			socket.on("auth:start", () => {
+				socket.emit("auth:perform", {user: "probe", token: rawToken});
+			});
+
+		it("should keep settings few and small", () =>
+			new Promise<void>((resolve) => {
+				signIn();
+				socket.on("init", () => {
+					probe!.config.clientSettings = {};
+					socket.emit("setting:set", {name: "big", value: "x".repeat(70000)});
+					socket.emit("setting:set", {name: "bad name", value: 1});
+
+					for (let i = 0; i < 150; i++) {
+						socket.emit("setting:set", {name: `s${i}`, value: i});
+					}
+
+					socket.emit("setting:set", {name: "s0", value: "changed"});
+					socket.emit("sessions:get");
+				});
+				socket.on("sessions:list", () => {
+					const settings = probe!.config.clientSettings;
+					expect(settings).to.not.have.any.keys("big", "bad name", "s100");
+					expect(Object.keys(settings)).to.have.lengthOf(100);
+					expect(settings.s0).to.equal("changed");
+					resolve();
+				});
+			}));
+
+		it("should tell the browser when its push service is refused", () =>
+			new Promise<void>((resolve) => {
+				signIn();
+				socket.on("init", () => {
+					socket.emit("push:register", {
+						endpoint: "http://169.254.169.254/latest/meta-data/",
+						keys: {p256dh: "key", auth: "auth"},
+					});
+				});
+				socket.on("push:refused", () => resolve());
+			}));
+
+		it("should refuse a new password longer than 72 bytes", () =>
+			new Promise<void>((resolve) => {
+				const hash = probe?.config.password;
+				signIn();
+				socket.on("init", () => {
+					socket.emit("change-password", {
+						old_password: password,
+						new_password: "a".repeat(73),
+						verify_password: "a".repeat(73),
+					});
+				});
+				socket.on("change-password", (result) => {
+					expect(result).to.deep.equal({success: false, error: "password_too_long"});
+					expect(probe!.config.password).to.equal(hash);
+					resolve();
+				});
+			}));
+
+		it("should limit the sockets one user has open", async () => {
+			// Sockets of earlier tests are detached a moment after they close
+			await new Promise((resolve) => setTimeout(resolve, 200));
+
+			await new Promise<void>((resolve) => {
+				const before = Object.keys(probe?.attachedClients ?? {}).length;
+				// A socket that is already gone does not take a place
+				probe!.attachedClients.gone = {token: "", openChannel: -1};
+				let browser = probe!.config.browser;
+				const sockets = Array.from({length: 25}, () =>
+					io(webURL, {
+						path: "/socket.io/",
+						reconnection: false,
+						transports: ["websocket"],
+					})
+				);
+				let inits = 0;
+				let refused = 0;
+
+				const settled = () => {
+					if (inits + refused < sockets.length) {
+						return;
+					}
+
+					delete probe!.attachedClients.gone;
+					expect(inits).to.equal(20 - before);
+					expect(refused).to.equal(25 - inits);
+					expect(Object.keys(probe!.attachedClients)).to.have.lengthOf(20);
+					sockets.forEach((s) => s.close());
+					resolve();
+				};
+
+				for (const s of sockets) {
+					s.on("auth:start", () =>
+						s.emit("auth:perform", {user: "probe", token: rawToken})
+					);
+					s.on("init", () => {
+						inits++;
+						browser = probe!.config.browser;
+						settled();
+					});
+					s.on("auth:refused", () => {
+						refused++;
+						// A refused socket leaves the account's browser details alone
+						expect(probe!.config.browser).to.equal(browser);
+						settled();
+					});
+				}
+			});
+		});
+
+		it("should sign in once however many token frames arrive while it looks up the address", () =>
+			new Promise<void>((resolve) => {
+				const webirc = Config.values.webirc;
+				Config.values.webirc = {"irc.example.com": "secret"} as any;
+				let successes = 0;
+
+				socket.on("auth:start", () => {
+					for (let i = 0; i < 5; i++) {
+						socket.emit("auth:perform", {user: "probe", token: rawToken});
+					}
+				});
+				socket.on("auth:success", () => successes++);
+				socket.on("init", () => {
+					setTimeout(() => {
+						Config.values.webirc = webirc;
+						expect(successes).to.equal(1);
+						resolve();
+					}, 300);
+				});
+			}));
+
+		it("should not fill the log with sign-in attempts that have no password", () =>
+			new Promise<void>((resolve) => {
+				const logged = () =>
+					logWarnStub
+						.getCalls()
+						.filter((call) => String(call.args[0]).startsWith("Authentication without"))
+						.length;
+				const before = logged();
+				let failed = 0;
+
+				socket.on("auth:start", () => {
+					for (let i = 0; i < 30; i++) {
+						socket.emit("auth:perform", {user: "probe"});
+					}
+				});
+				socket.on("auth:failed", () => {
+					if (++failed === 30) {
+						expect(logged() - before).to.be.at.most(10);
+						resolve();
+					}
+				});
+			}));
+
+		it("should name sessions without their stored key and sign one out by that name", () =>
+			new Promise<void>((resolve) => {
+				const otherKey = "c".repeat(128);
+				let lists = 0;
+				signIn();
+				socket.on("init", () => {
+					probe!.config.sessions[otherKey] = {lastUse: 1} as any;
+					socket.emit("sessions:get");
+				});
+				socket.on("sessions:list", (sessions: {current: boolean; token: string}[]) => {
+					const keys = Object.keys(probe!.config.sessions);
+					expect(sessions.some((s) => keys.includes(s.token))).to.be.false;
+
+					if (++lists === 1) {
+						socket.emit("sign-out", sessions.find((s) => !s.current)!.token);
+						return;
+					}
+
+					expect(keys).to.not.include(otherKey);
+					expect(sessions).to.have.lengthOf(keys.length);
+					resolve();
+				});
+			}));
+
+		for (const [reverseProxy, header, expected] of [
+			[true, "http, https", true],
+			[true, "https, http", false],
+			[2, "https, http", true],
+			[false, "https", false],
+		] as const) {
+			it(`should read X-Forwarded-Proto "${header}" with reverseProxy ${reverseProxy}`, () =>
+				new Promise<void>((resolve) => {
+					Config.values.reverseProxy = reverseProxy;
+
+					const proxied = io(webURL, {
+						path: "/socket.io/",
+						reconnection: false,
+						transports: ["websocket"],
+						extraHeaders: {"X-Forwarded-Proto": header},
+					});
+
+					proxied.on("auth:start", () => {
+						proxied.emit("auth:perform", {user: "probe", token: rawToken});
+					});
+					proxied.on("init", () => {
+						Config.values.reverseProxy = false;
+						proxied.close();
+						expect(probe!.config.browser!.isSecure).to.equal(expected);
+						resolve();
+					});
+				}));
+		}
 	});
 
 	it("should log a repeated uncaught exception once a minute", async function () {

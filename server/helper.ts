@@ -28,6 +28,7 @@ const Helper = {
 		hash: passwordHash,
 		compare: passwordCompare,
 		requiresUpdate: passwordRequiresUpdate,
+		isTooLong: passwordIsTooLong,
 	},
 };
 
@@ -89,6 +90,12 @@ function expandHome(shortenedPath: string) {
 
 function passwordRequiresUpdate(password: string) {
 	return bcrypt.getRounds(password) !== 11;
+}
+
+// bcrypt ignores everything past 72 bytes, so a longer password would also
+// accept any other ending
+function passwordIsTooLong(password: string) {
+	return Buffer.byteLength(password, "utf8") > 72;
 }
 
 function passwordHash(password: string) {
@@ -154,6 +161,16 @@ function compareWithWildcard(a: string, b: string) {
 	// there. Greedy matching that only ever retries from the last "*" is O(n*m).
 	const pattern = a.toLowerCase();
 	const subject = (b ?? "").toLowerCase();
+
+	if (pattern === "*") {
+		return true;
+	}
+
+	// No real nick, ident or host is this long, and the cost grows with both lengths
+	if (pattern.length > 255 || subject.length > 255) {
+		return false;
+	}
+
 	let p = 0;
 	let s = 0;
 	let star = -1;
