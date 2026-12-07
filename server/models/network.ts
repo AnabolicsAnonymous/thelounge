@@ -10,14 +10,21 @@ import STSPolicies from "../plugins/sts";
 import ClientCertificate, {ClientCertificateType} from "../plugins/clientCertificate";
 import ScramSha256 from "../plugins/scram";
 import createNestedBatches, {Line} from "../plugins/nestedBatches";
+import {
+	BoundedNetTransport,
+	createLineGuard,
+	newIrcBudget,
+	whoisHostHandler,
+} from "../plugins/ircLimits";
 import Client from "../client";
 import log from "../log";
 import {MessageType} from "../../shared/types/msg";
 import {ChanType} from "../../shared/types/chan";
 import {SharedNetwork} from "../../shared/types/network";
 
-const MAX_CHANNELS = 1000;
+export const MAX_CHANNELS = 1000;
 const SCRAM = "SCRAM-SHA-256";
+const MAX_SCRAM_EXCHANGES = 3;
 
 type RawMiddleware = (
 	command: string,
@@ -163,6 +170,8 @@ class Network {
 	};
 
 	monitorList!: string[];
+	// gives back what this network's connection holds of the user's IRC budget
+	releaseIrcBudget?: () => void;
 	toBeMonitored!: string[];
 
 	// TODO: this is only available on export
@@ -318,6 +327,13 @@ class Network {
 			this.port = Config.values.defaults.port;
 			this.tls = Config.values.defaults.tls;
 			this.rejectUnauthorized = Config.values.defaults.rejectUnauthorized;
+
+			// a proxy would let the connection go anywhere the proxy reaches
+			this.proxyEnabled = false;
+			this.proxyHost = "";
+			this.proxyPort = 1080;
+			this.proxyUsername = "";
+			this.proxyPassword = "";
 		}
 
 		if (this.host.length === 0) {
@@ -356,16 +372,49 @@ class Network {
 			// it will keep trying for well over an hour (plus the timeouts)
 			auto_reconnect_max_retries: 30,
 
+			transport: BoundedNetTransport,
+
 			// TODO: this type should be set after setIrcFrameworkOptions
 		}) as NetworkWithIrcFramework["irc"];
 
 		this.setIrcFrameworkOptions(client);
 
+		this.irc.command_handler.addHandler("RPL_WHOISHOST", whoisHostHandler);
+
 		// Commands and events are dispatched synchronously from the socket's data
 		// handler, so a line irc-framework or an event handler cannot cope with
 		// would otherwise escape as an uncaught exception. Drop that line instead.
 		let scram: ScramSha256 | null = null;
+		let scramExchanges = 0;
 		let unnest = createNestedBatches();
+		// shared by all of the user's networks
+		client.ircBudget ??= newIrcBudget();
+		const newLineGuard = () =>
+			createLineGuard(
+				(name) => this.irc.caseLower(name),
+				(text) => log.warn(`${String(client.name)} on ${this.host}: ${text}`),
+				client.ircBudget
+			);
+		let guard = newLineGuard();
+
+		const resetGuard = () => {
+			guard.release();
+			guard = newLineGuard();
+		};
+
+		this.releaseIrcBudget = () => guard.release();
+
+		// a new connection starts with empty irc-framework caches and a fresh SASL allowance
+		this.irc.on("connecting", () => {
+			resetGuard();
+			scramExchanges = 0;
+		});
+
+		// irc-framework keeps a closed connection's caches until it connects again
+		this.irc.on("socket close", () => {
+			this.irc.command_handler.resetCache();
+			resetGuard();
+		});
 
 		this.irc.use((_irc: unknown, rawMiddleware: {use: (fn: RawMiddleware) => void}) => {
 			rawMiddleware.use((command, message, rawLine, _client, next) => {
@@ -374,6 +423,11 @@ class Network {
 					const param = (message as {params?: unknown[]}).params?.[0];
 
 					if (typeof param === "string") {
+						// each exchange costs a key derivation the server picks the cost of
+						if (!scram && scramExchanges++ >= MAX_SCRAM_EXCHANGES) {
+							return;
+						}
+
 						scram ??= this.createScram(client);
 						scram.receive(param);
 					}
@@ -405,7 +459,7 @@ class Network {
 				}
 
 				try {
-					if (unnest(message as Line)) {
+					if (unnest(message as Line) && guard.admit(message as Line, rawLine)) {
 						next();
 					}
 				} catch (e: any) {
@@ -616,6 +670,7 @@ class Network {
 	}
 
 	destroy() {
+		this.releaseIrcBudget?.();
 		this.channels.forEach((channel) => channel.destroy());
 	}
 
@@ -735,12 +790,6 @@ class Network {
 			"saslAccount",
 			"saslPassword",
 			"commands",
-
-			"proxyEnabled",
-			"proxyHost",
-			"proxyPort",
-			"proxyUsername",
-			"proxyPassword",
 		];
 
 		if (!Config.values.lockNetwork) {
@@ -748,6 +797,13 @@ class Network {
 			fieldsToReturn.push("port");
 			fieldsToReturn.push("tls");
 			fieldsToReturn.push("rejectUnauthorized");
+			fieldsToReturn.push(
+				"proxyEnabled",
+				"proxyHost",
+				"proxyPort",
+				"proxyUsername",
+				"proxyPassword"
+			);
 		}
 
 		const data = _.pick(this, fieldsToReturn) as Network;

@@ -6,8 +6,11 @@ import Msg from "../../models/msg";
 import Helper from "../../helper";
 import Config from "../../config";
 import {storeRemoteImage} from "./link";
+import storage from "../storage";
 import {MessageType} from "../../../shared/types/msg";
 import {ChanType, ChanState} from "../../../shared/types/chan";
+
+const MAX_ICON_FETCHES = 3;
 
 // https://ircv3.net/specs/extensions/monitor — RPL_ISUPPORT MONITOR token.
 // null = unsupported, 0 = supported with no limit, N>0 = supported with limit.
@@ -107,7 +110,8 @@ export default <IrcEventHandler>function (irc, network) {
 	});
 
 	irc.on("socket connected", function () {
-		if (irc.network.options.PREFIX) {
+		// a PREFIX token sent without a value leaves `true` here
+		if (Array.isArray(irc.network.options.PREFIX)) {
 			network.serverOptions.PREFIX.update(irc.network.options.PREFIX);
 		}
 
@@ -301,6 +305,12 @@ export default <IrcEventHandler>function (irc, network) {
 	// The draft/ICON token is shown only from the server's own preview
 	// storage, so browsers never contact a third party
 	let iconSource: string | null = null;
+	// Each new icon is a download and a stored file, so a server gets a few per connection
+	let iconFetches = 0;
+
+	irc.on("socket close", () => {
+		iconFetches = 0;
+	});
 
 	function updateIcon(source: unknown) {
 		const url = typeof source === "string" && source.length <= 512 ? source : null;
@@ -310,15 +320,26 @@ export default <IrcEventHandler>function (irc, network) {
 		}
 
 		iconSource = url;
-		network.serverOptions.icon = "";
 
-		if (url) {
+		if (network.serverOptions.icon) {
+			storage.dereference(network.serverOptions.icon);
+			network.serverOptions.icon = "";
+		}
+
+		if (url && iconFetches++ < MAX_ICON_FETCHES) {
 			storeRemoteImage(url)
 				.then((uri) => {
-					if (uri && iconSource === url) {
-						network.serverOptions.icon = uri;
-						sendOptions();
+					if (!uri) {
+						return;
 					}
+
+					if (iconSource !== url) {
+						storage.dereference(uri);
+						return;
+					}
+
+					network.serverOptions.icon = uri;
+					sendOptions();
 				})
 				.catch(() => {
 					// Unreachable or refused by the address checks: no icon
