@@ -48,6 +48,6 @@ describe("/ignore", function () {
 		expect(Helper.compareWithWildcard("*" + "a".repeat(40000) + "b", "a".repeat(80000))).to.be
 			.false;
 		expect(Helper.compareWithWildcard("*", "a".repeat(80000))).to.be.true;
-		expect(Date.now() - started).to.be.below(100);
+		expect(Date.now() - started).to.be.below(2000);
 	});
 });

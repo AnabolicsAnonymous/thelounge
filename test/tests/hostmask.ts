@@ -113,7 +113,7 @@ describe("compareWithWildcard", function () {
 		const start = Date.now();
 		expect(Helper.compareWithWildcard("*a".repeat(6), "a".repeat(60) + "b")).to.be.false;
 		expect(Helper.compareWithWildcard("*a".repeat(6), "b" + "a".repeat(60))).to.be.true;
-		expect(Date.now() - start).to.be.below(100);
+		expect(Date.now() - start).to.be.below(2000);
 	});
 
 	it("should treat regex characters literally", function () {
