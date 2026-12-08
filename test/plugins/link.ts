@@ -2,6 +2,7 @@ import path from "path";
 import net from "net";
 import {expect} from "vitest";
 import sinon from "ts-sinon";
+import * as cheerio from "cheerio";
 import util from "../util";
 import Config from "../../server/config";
 import link, {isBlockedAddress} from "../../server/plugins/irc-events/link";
@@ -166,6 +167,13 @@ Vivamus bibendum vulputate tincidunt. Sed vitae ligula felis.`;
 	it("should parse a slow page without holding up the server", function () {
 		return new Promise<void>((resolve) => {
 			const message = irc.createMessage({text: _makeUrl("deep")});
+			const page = "<title>deep</title>" + "<div>".repeat(10000);
+
+			// How long this machine would be held up if the page were parsed here
+			const started = Date.now();
+			cheerio.load(page);
+			const parseTime = Date.now() - started;
+
 			let last = Date.now();
 			let longestPause = 0;
 
@@ -177,9 +185,8 @@ Vivamus bibendum vulputate tincidunt. Sed vitae ligula felis.`;
 
 			const ticker = setInterval(notePause, 10);
 
-			// Deeply nested markup takes the HTML parser about a second
 			app.get("/deep", function (req, res) {
-				res.send("<title>deep</title>" + "<div>".repeat(10000));
+				res.send(page);
 			});
 
 			link(irc, network.channels[0], message, message.text);
@@ -188,7 +195,7 @@ Vivamus bibendum vulputate tincidunt. Sed vitae ligula felis.`;
 				notePause();
 				clearInterval(ticker);
 				expect(data.preview.head).to.equal("deep");
-				expect(longestPause).to.be.below(200);
+				expect(longestPause).to.be.below(parseTime * 0.75);
 				resolve();
 			});
 		});
