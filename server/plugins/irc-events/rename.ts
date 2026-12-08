@@ -10,8 +10,28 @@ type RenamingStorage = {
 	renameChannel?: (network: Network, channel: Chan, oldName: string) => Promise<void>;
 };
 
+// Moving a channel's stored history rewrites all of it in one transaction, which
+// a server could otherwise ask for in a loop
+const HISTORY_MOVES_BURST = 3;
+const HISTORY_MOVE_EVERY_MS = 60 * 1000;
+
 export default <IrcEventHandler>function (irc, network) {
 	const client = this;
+	let moves = HISTORY_MOVES_BURST;
+	let lastMove = Date.now();
+
+	const mayMoveHistory = () => {
+		const now = Date.now();
+		moves = Math.min(HISTORY_MOVES_BURST, moves + (now - lastMove) / HISTORY_MOVE_EVERY_MS);
+		lastMove = now;
+
+		if (moves < 1) {
+			return false;
+		}
+
+		moves--;
+		return true;
+	};
 
 	irc.on("unknown command", function (command) {
 		if (command.command !== "RENAME") {
@@ -38,10 +58,15 @@ export default <IrcEventHandler>function (irc, network) {
 
 		client.emit("channel:rename", {chan: chan.id, name: newName});
 
-		for (const storage of client.messageStorage as RenamingStorage[]) {
-			storage
-				.renameChannel?.(network, chan, oldName)
-				.catch((e: any) => log.error(`Failed to rename a channel log: ${e?.message ?? e}`));
+		// Past the allowance the window is renamed, but its history stays under the old name
+		if (mayMoveHistory()) {
+			for (const storage of client.messageStorage as RenamingStorage[]) {
+				storage
+					.renameChannel?.(network, chan, oldName)
+					.catch((e: any) =>
+						log.error(`Failed to rename a channel log: ${e?.message ?? e}`)
+					);
+			}
 		}
 
 		chan.pushMessage(

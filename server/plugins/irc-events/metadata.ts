@@ -57,10 +57,15 @@ export default <IrcEventHandler>function (irc, network) {
 			return set(nick, "avatar", undefined);
 		}
 
+		// Avatars are shown in user lists only, so nobody else's is kept
+		if (!network.channels.some((chan) => chan.findUser(nick))) {
+			return;
+		}
+
 		const stored = avatars.get(url);
-		wanted.set(lower, url);
 
 		if (stored !== undefined) {
+			wanted.set(lower, url);
 			return set(nick, "avatar", stored || undefined);
 		}
 
@@ -68,6 +73,7 @@ export default <IrcEventHandler>function (irc, network) {
 			return;
 		}
 
+		wanted.set(lower, url);
 		avatars.set(url, "");
 		storeRemoteImage(url)
 			.then((uri) => {

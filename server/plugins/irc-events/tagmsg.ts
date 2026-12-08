@@ -91,33 +91,56 @@ export default <IrcEventHandler>function (irc, network) {
 
 		// Past a per-message limit it is dropped, so a peer cannot grow the store
 		// without bound.
-		if (chan.applyReaction(reactedTo, data.nick, reaction, Boolean(removed)) === "refused") {
+		const applied = chan.applyReaction(reactedTo, data.nick, reaction, Boolean(removed));
+
+		if (applied === "refused") {
 			return;
 		}
 
-		client.emit("reaction", {
-			network: network.uuid,
-			chan: chan.id,
-			target: reactedTo,
-			nick: data.nick,
-			reaction,
-			removed: Boolean(removed),
-			time: Date.now(),
-		});
+		const relay = () =>
+			client.emit("reaction", {
+				network: network.uuid,
+				chan: chan.id,
+				target: reactedTo,
+				nick: data.nick,
+				reaction,
+				removed: Boolean(removed),
+				time: Date.now(),
+			});
 
 		if (removed) {
+			relay();
 			client.messageProvider
 				?.removeReaction(network, chan, reactedTo, data.nick, reaction)
 				.catch((e: any) => log.error(String(e)));
-		} else {
-			client.messageProvider
-				?.addReaction(network, chan, {
+			return;
+		}
+
+		// A message no longer in memory takes a reaction only if it is stored, and
+		// storage applies the caps, so invented message ids add nothing anywhere
+		const unloaded = applied === "unloaded";
+
+		if (!unloaded) {
+			relay();
+		}
+
+		client.messageProvider
+			?.addReaction(
+				network,
+				chan,
+				{
 					target: reactedTo,
 					reaction,
 					nick: data.nick,
 					time: Date.now(),
-				})
-				.catch((e: any) => log.error(String(e)));
-		}
+				},
+				unloaded
+			)
+			.then((stored) => {
+				if (unloaded && stored) {
+					relay();
+				}
+			})
+			.catch((e: any) => log.error(String(e)));
 	});
 };

@@ -117,9 +117,14 @@ describe("tagmsg handler", function () {
 		beforeEach(function () {
 			stored = [];
 			client.messageProvider = {
-				addReaction(_n: any, _c: any, r: any) {
-					stored.push(`add ${r.target} ${r.nick} ${r.reaction}`);
-					return Promise.resolve();
+				addReaction(_n: any, _c: any, r: any, requireMessage?: boolean) {
+					stored.push(
+						`add ${r.target} ${r.nick} ${r.reaction}${
+							requireMessage ? " if stored" : ""
+						}`
+					);
+					// Only "old-msg" is in storage
+					return Promise.resolve(!requireMessage || r.target === "old-msg");
 				},
 				removeReaction(_n: any, _c: any, target: string, nick: string, r: string) {
 					stored.push(`remove ${target} ${nick} ${r}`);
@@ -131,18 +136,33 @@ describe("tagmsg handler", function () {
 		const react = (tags: Record<string, string>) =>
 			emitTagmsg({tags: {"+reply": "old-msg", ...tags}});
 
-		it("stores and relays a reaction to a message that is no longer in memory", function () {
+		it("stores and relays a reaction to a stored message that is no longer in memory", async function () {
 			let relayed = 0;
 			client.on("reaction", () => relayed++);
 
 			react({"+draft/react": "👍"});
 			react({"+draft/unreact": "👍"});
+			await new Promise((resolve) => setImmediate(resolve));
 
 			expect(stored).to.deep.equal([
-				"add old-msg other-user 👍",
+				"add old-msg other-user 👍 if stored",
 				"remove old-msg other-user 👍",
 			]);
 			expect(relayed).to.equal(2);
+		});
+
+		it("neither stores nor relays a reaction to a message that does not exist", async function () {
+			let relayed = 0;
+			client.on("reaction", () => relayed++);
+
+			for (let i = 0; i < 100; i++) {
+				emitTagmsg({tags: {"+reply": `invented${i}`, "+draft/react": "👍"}});
+			}
+
+			await new Promise((resolve) => setImmediate(resolve));
+
+			expect(relayed).to.equal(0);
+			expect(stored.every((entry) => entry.endsWith(" if stored"))).to.be.true;
 		});
 
 		it("drops a reaction over the per-nick cap", function () {

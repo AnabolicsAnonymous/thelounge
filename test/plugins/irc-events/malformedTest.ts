@@ -52,6 +52,27 @@ describe("IRC events with missing parameters", function () {
 		});
 	}
 
+	it("should apply a channel MODE after a PREFIX token without a value", function () {
+		Object.assign(irc, {network: {options: {PREFIX: true}, cap: {isEnabled: () => false}}});
+		(network as any).irc = irc;
+
+		network.channels[1].pushMessage = () => {};
+
+		client.save = () => {};
+
+		expect(() => {
+			irc.emit("mode", {
+				nick: "op",
+				target: "#test-channel",
+				modes: [{mode: "+k", param: "secret"}],
+				raw_modes: "+k",
+				raw_params: ["secret"],
+				time: Date.now(),
+			});
+		}).to.not.throw();
+		expect(network.channels[1].key).to.equal("secret");
+	});
+
 	it("should not open a window for someone else joining an unknown channel", function () {
 		irc.emit("join", {nick: "x", channel: "#elsewhere", time: Date.now()});
 		expect(network.channels).to.have.lengthOf(2);
