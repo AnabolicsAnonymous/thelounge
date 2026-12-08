@@ -163,8 +163,6 @@ export default function (client: Client, chan: Chan, msg: Msg, cleanText: string
 }
 
 function parseHtml(preview, res, client: Client) {
-	// TODO:
-	// eslint-disable-next-line @typescript-eslint/no-misused-promises
 	return new Promise((resolve: (preview: FetchRequest | null) => void) => {
 		void parseHtmlMeta(res.data)
 			.catch(() => null)
