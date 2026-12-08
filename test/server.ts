@@ -366,6 +366,8 @@ describe("Server", function () {
 			new Promise<void>((resolve) => {
 				const {chan, network} = limitsNetwork();
 				const input = sinon.stub(Client.prototype, "input");
+				// The allowance refills with time, however slow the machine
+				const clock = sinon.useFakeTimers({now: Date.now(), toFake: ["Date"]});
 				const notices: string[] = [];
 
 				socket.on("auth:start", () => {
@@ -384,7 +386,8 @@ describe("Server", function () {
 				socket.on("sessions:list", () => {
 					probe!.networks.splice(probe!.networks.indexOf(network as any), 1);
 					input.restore();
-					expect(input.callCount).to.be.within(300, 304);
+					clock.restore();
+					expect(input.callCount).to.equal(300);
 					expect(input.firstCall.args[0].text).to.equal("line 0");
 					expect(notices).to.have.lengthOf(1);
 					expect(notices[0]).to.include("too quickly");
@@ -416,6 +419,7 @@ describe("Server", function () {
 		it("should disconnect a socket that floods the server", () =>
 			new Promise<void>((resolve) => {
 				const input = sinon.stub(Client.prototype, "input");
+				const clock = sinon.useFakeTimers({now: Date.now(), toFake: ["Date"]});
 
 				socket.on("auth:start", () => {
 					socket.emit("auth:perform", {user: "probe", token: rawToken});
@@ -427,6 +431,7 @@ describe("Server", function () {
 				});
 				socket.on("disconnect", (reason) => {
 					input.restore();
+					clock.restore();
 					expect(reason).to.equal("io server disconnect");
 					expect(input.callCount).to.be.below(310);
 					resolve();
@@ -591,6 +596,8 @@ describe("Server", function () {
 		it("should not let parallel connections each get the free attempts", () =>
 			new Promise<void>((resolve) => {
 				const compareSpy = sinon.spy(Helper.password, "compare");
+				// The wait after the free attempts must not run out on a slow machine
+				const clock = sinon.useFakeTimers({now: Date.now(), toFake: ["Date"]});
 				const sockets = Array.from({length: 10}, () =>
 					io(webURL, {
 						path: "/socket.io/",
@@ -612,6 +619,7 @@ describe("Server", function () {
 
 						if (++failed === sockets.length) {
 							compareSpy.restore();
+							clock.restore();
 							sockets.forEach((other) => other.close());
 							expect(compareSpy.callCount).to.equal(5);
 							expect(throttled).to.equal(5);
@@ -642,6 +650,7 @@ describe("Server", function () {
 		it("should stop checking passwords after repeated failures", () =>
 			new Promise<void>((resolve) => {
 				const compareSpy = sinon.spy(Helper.password, "compare");
+				const clock = sinon.useFakeTimers({now: Date.now(), toFake: ["Date"]});
 				let attempts = 0;
 
 				socket.on("auth:start", () => {
@@ -653,6 +662,7 @@ describe("Server", function () {
 					// Earlier tests may already have failed from this address
 					if (compareSpy.callCount < attempts) {
 						compareSpy.restore();
+						clock.restore();
 						expect(attempts).to.be.at.most(6);
 						resolve();
 						return;
