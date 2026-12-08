@@ -163,6 +163,37 @@ Vivamus bibendum vulputate tincidunt. Sed vitae ligula felis.`;
 		});
 	});
 
+	it("should parse a slow page without holding up the server", function () {
+		return new Promise<void>((resolve) => {
+			const message = irc.createMessage({text: _makeUrl("deep")});
+			let last = Date.now();
+			let longestPause = 0;
+
+			const notePause = () => {
+				const now = Date.now();
+				longestPause = Math.max(longestPause, now - last);
+				last = now;
+			};
+
+			const ticker = setInterval(notePause, 10);
+
+			// Deeply nested markup takes the HTML parser about a second
+			app.get("/deep", function (req, res) {
+				res.send("<title>deep</title>" + "<div>".repeat(10000));
+			});
+
+			link(irc, network.channels[0], message, message.text);
+
+			irc.once("msg:preview", function (data) {
+				notePause();
+				clearInterval(ticker);
+				expect(data.preview.head).to.equal("deep");
+				expect(longestPause).to.be.below(200);
+				resolve();
+			});
+		});
+	});
+
 	it("should prefer og:title over title", function () {
 		return new Promise<void>((resolve) => {
 			const message = irc.createMessage({

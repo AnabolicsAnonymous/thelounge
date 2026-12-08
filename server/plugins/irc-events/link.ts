@@ -1,5 +1,3 @@
-import * as cheerio from "cheerio";
-import type {Element} from "domhandler";
 import got from "got";
 import dns from "dns";
 import net from "net";
@@ -12,6 +10,7 @@ import Helper from "../../helper";
 import {findLinksWithSchema} from "../../../shared/linkify";
 import {LinkPreview} from "../../../shared/types/msg";
 import storage from "../storage";
+import {HtmlMeta, parseHtmlMeta} from "../htmlMeta";
 import Client from "../../client";
 import Chan from "../../models/chan";
 import Msg from "../../models/msg";
@@ -167,69 +166,70 @@ function parseHtml(preview, res, client: Client) {
 	// TODO:
 	// eslint-disable-next-line @typescript-eslint/no-misused-promises
 	return new Promise((resolve: (preview: FetchRequest | null) => void) => {
-		const $ = cheerio.load(res.data);
+		void parseHtmlMeta(res.data)
+			.catch(() => null)
+			.then((found) => {
+				// A page that could not be parsed in time shows no preview
+				const meta = found ?? {
+					ogType: "",
+					video: [],
+					audio: [],
+					title: "",
+					description: "",
+					image: "",
+				};
 
-		return parseHtmlMedia($, preview, client)
-			.then((newRes) => resolve(newRes))
-			.catch(() => {
-				preview.type = "link";
-				preview.head =
-					$('meta[property="og:title"]').attr("content") ||
-					$("head > title, title").first().text() ||
-					"";
-				preview.body =
-					$('meta[property="og:description"]').attr("content") ||
-					$('meta[name="description"]').attr("content") ||
-					"";
+				return parseHtmlMedia(meta, preview, client)
+					.then((newRes) => resolve(newRes))
+					.catch(() => {
+						preview.type = "link";
+						preview.head = meta.title;
+						preview.body = meta.description;
 
-				if (preview.head.length) {
-					preview.head = preview.head.substr(0, 100);
-				}
+						if (preview.head.length) {
+							preview.head = preview.head.substr(0, 100);
+						}
 
-				if (preview.body.length) {
-					preview.body = preview.body.substr(0, 300);
-				}
+						if (preview.body.length) {
+							preview.body = preview.body.substr(0, 300);
+						}
 
-				if (!Config.values.prefetchStorage && Config.values.disableMediaPreview) {
-					resolve(res);
-					return;
-				}
+						if (!Config.values.prefetchStorage && Config.values.disableMediaPreview) {
+							resolve(res);
+							return;
+						}
 
-				let thumb =
-					$('meta[property="og:image"]').attr("content") ||
-					$('meta[name="twitter:image:src"]').attr("content") ||
-					$('link[rel="image_src"]').attr("href") ||
-					"";
+						let thumb = meta.image;
 
-				// Make sure thumbnail is a valid and absolute url
-				if (thumb.length) {
-					thumb = normalizeURL(thumb, preview.link) || "";
-				}
+						// Make sure thumbnail is a valid and absolute url
+						if (thumb.length) {
+							thumb = normalizeURL(thumb, preview.link) || "";
+						}
 
-				// Verify that thumbnail pic exists and is under allowed size
-				if (thumb.length) {
-					fetch(thumb, {language: client.config.browser?.language || ""})
-						.then((resThumb) => {
-							if (
-								resThumb !== null &&
-								imageTypeRegex.test(resThumb.type) &&
-								resThumb.size <= Config.values.prefetchMaxImageSize * 1024
-							) {
-								preview.thumbActualUrl = thumb;
-							}
+						// Verify that thumbnail pic exists and is under allowed size
+						if (thumb.length) {
+							fetch(thumb, {language: client.config.browser?.language || ""})
+								.then((resThumb) => {
+									if (
+										resThumb !== null &&
+										imageTypeRegex.test(resThumb.type) &&
+										resThumb.size <= Config.values.prefetchMaxImageSize * 1024
+									) {
+										preview.thumbActualUrl = thumb;
+									}
 
-							resolve(resThumb);
-						})
-						.catch(() => resolve(null));
-				} else {
-					resolve(res);
-				}
+									resolve(resThumb);
+								})
+								.catch(() => resolve(null));
+						} else {
+							resolve(res);
+						}
+					});
 			});
 	});
 }
 
-// TODO: type $
-function parseHtmlMedia($: any, preview, client: Client): Promise<FetchRequest> {
+function parseHtmlMedia(meta: HtmlMeta, preview, client: Client): Promise<FetchRequest> {
 	return new Promise((resolve, reject) => {
 		if (Config.values.disableMediaPreview) {
 			reject();
@@ -237,7 +237,7 @@ function parseHtmlMedia($: any, preview, client: Client): Promise<FetchRequest> 
 		}
 
 		let foundMedia = false;
-		const openGraphType = $('meta[property="og:type"]').attr("content");
+		const openGraphType = meta.ogType;
 
 		// Certain news websites may include video and audio tags,
 		// despite actually being an article (as indicated by og:type).
@@ -251,24 +251,22 @@ function parseHtmlMedia($: any, preview, client: Client): Promise<FetchRequest> 
 			return;
 		}
 
-		["video", "audio"].forEach((type) => {
+		(["video", "audio"] as const).forEach((type) => {
 			if (foundMedia) {
 				return;
 			}
 
-			$(`meta[property="og:${type}:type"]`).each(function (this: Element, i: number) {
-				const mimeType = $(this).attr("content");
-
+			meta[type].some(({type: mimeType, url}) => {
 				if (!mimeType) {
-					return;
+					return false;
 				}
 
 				if (mediaTypeRegex.test(mimeType)) {
 					// If we match a clean video or audio tag, parse that as a preview instead
-					let mediaUrl = $($(`meta[property="og:${type}"]`).get(i)).attr("content");
+					let mediaUrl: string | undefined = url;
 
 					if (!mediaUrl) {
-						return;
+						return false;
 					}
 
 					// Make sure media is a valid url
@@ -276,7 +274,7 @@ function parseHtmlMedia($: any, preview, client: Client): Promise<FetchRequest> 
 
 					// Make sure media is a valid url
 					if (!mediaUrl) {
-						return;
+						return false;
 					}
 
 					foundMedia = true;
@@ -301,8 +299,10 @@ function parseHtmlMedia($: any, preview, client: Client): Promise<FetchRequest> 
 						})
 						.catch(reject);
 
-					return false;
+					return true;
 				}
+
+				return false;
 			});
 		});
 
