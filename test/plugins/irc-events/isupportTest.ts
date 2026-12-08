@@ -46,6 +46,17 @@ describe("ISUPPORT updates", function () {
 	});
 });
 
+describe("PREFIX without a value", function () {
+	it("leaves the user list working", function () {
+		const {irc, network, options} = setup();
+		options.PREFIX = true;
+		const chan = network.channels[1];
+
+		expect(() => irc.emit("socket connected")).to.not.throw();
+		expect(() => chan.getSortedUsers(irc as any)).to.not.throw();
+	});
+});
+
 describe("network icon", function () {
 	it("never shows an icon that cannot come from preview storage", async function () {
 		const {irc, network, options} = setup();

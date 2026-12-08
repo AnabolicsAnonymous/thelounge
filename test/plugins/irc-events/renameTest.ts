@@ -1,5 +1,6 @@
 import {expect} from "chai";
 import {EventEmitter} from "events";
+import sinon from "ts-sinon";
 
 import util from "../../util";
 import rename from "../../../server/plugins/irc-events/rename";
@@ -56,6 +57,32 @@ describe("draft/channel-rename", function () {
 		expect(emitted).to.deep.equal([["channel:rename", {chan: id, name: "#renamed"}]]);
 		expect(renamed).to.deep.equal(["#test-channel -> #renamed"]);
 		expect(saved()).to.equal(1);
+	});
+
+	it("moves stored history for a few renames, then one a minute", function () {
+		const clock = sinon.useFakeTimers({now: Date.now(), toFake: ["Date"]});
+
+		try {
+			const {irc, network, renamed} = setup();
+
+			for (let i = 0; i < 10; i++) {
+				const [from, to] = i % 2 ? ["#b", "#test-channel"] : ["#test-channel", "#b"];
+				irc.emit("unknown command", {command: "RENAME", nick: "op", params: [from, to]});
+			}
+
+			expect(network.getChannel("#test-channel")).to.not.be.undefined;
+			expect(renamed).to.have.lengthOf(3);
+
+			clock.tick(60 * 1000);
+			irc.emit("unknown command", {
+				command: "RENAME",
+				nick: "op",
+				params: ["#test-channel", "#c"],
+			});
+			expect(renamed).to.have.lengthOf(4);
+		} finally {
+			clock.restore();
+		}
 	});
 
 	for (const params of [

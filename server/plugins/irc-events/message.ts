@@ -113,7 +113,13 @@ export default <IrcEventHandler>function (irc, network) {
 			if (data.channelContext && target === data.nick) {
 				const contextChan = network.getChannel(data.channelContext);
 
-				if (contextChan && contextChan.type === ChanType.CHANNEL) {
+				// Anyone can name any channel in the tag; only a shared channel is believed
+				if (
+					contextChan &&
+					contextChan.type === ChanType.CHANNEL &&
+					contextChan.findUser(data.nick) &&
+					contextChan.findUser(irc.user.nick)
+				) {
 					chan = contextChan;
 				}
 			}

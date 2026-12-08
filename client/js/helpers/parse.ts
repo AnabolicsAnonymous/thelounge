@@ -156,7 +156,8 @@ function parseLine(text: string, message?: ClientMessage, network?: ClientNetwor
 					target: "_blank",
 					rel: "noopener",
 				},
-				fragments
+				// Unstyled, so colours cannot hide part of where the link goes
+				textPart.fragments.map((fragment) => fragment.text).join("")
 			);
 
 			if (!preview) {

@@ -91,9 +91,12 @@ export default <IrcEventHandler>function (irc, network) {
 		const userModeSortPriority = {};
 		const supportsMultiPrefix = network.irc.network.cap.isEnabled("multi-prefix");
 
-		irc.network.options.PREFIX.forEach((prefix, index) => {
-			userModeSortPriority[prefix.symbol] = index;
-		});
+		// a PREFIX token sent without a value leaves `true` here
+		(Array.isArray(irc.network.options.PREFIX) ? irc.network.options.PREFIX : []).forEach(
+			(prefix, index) => {
+				userModeSortPriority[prefix.symbol] = index;
+			}
+		);
 
 		data.modes.forEach((mode) => {
 			const add = mode.mode[0] === "+";

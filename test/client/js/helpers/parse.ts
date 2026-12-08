@@ -396,15 +396,19 @@ describe("IRC formatted message parser", () => {
 	it("should go bonkers like mirc", () => {
 		const testCases = [
 			{
+				// Links are shown without styling, so no colour can hide part of one
 				input: "\x02irc\x0f://\x1dirc.example.com\x0f/\x034,8thelounge",
 				expected:
 					'<a href="irc://irc.example.com/thelounge" dir="auto" target="_blank" rel="noopener">' +
-					'<span class="irc-bold">irc</span>' +
-					"://" +
-					'<span class="irc-italic">irc.example.com</span>' +
-					"/" +
-					'<span class="irc-fg4 irc-bg8">thelounge</span>' +
+					"irc://irc.example.com/thelounge" +
 					"</a>",
+			},
+			{
+				input: "http://good.example\x04FFFFFF,FFFFFF.evil.test/\x0F tail",
+				expected:
+					'<a href="http://good.example.evil.test/" dir="auto" target="_blank" rel="noopener">' +
+					"http://good.example.evil.test/" +
+					"</a> tail",
 			},
 			{
 				input: "\x02#\x038,9thelounge",
